@@ -1077,6 +1077,18 @@ GLOBAL_CONFIG_SCHEMA = [
         "Marketplace API",
     ),
     ("yes", bool, "Non-interactive mode by default (true/false)", "false"),
+    (
+        "enable_auto_update",
+        bool,
+        "Re-enable VS Code auto-update (unpin in extensions.json) after update/install (true/false)",
+        "false",
+    ),
+    (
+        "extensions_dir",
+        str,
+        "Explicit VS Code extensions directory containing extensions.json",
+        "auto-detected",
+    ),
 ]
 
 EXT_CONFIG_SCHEMA = [
@@ -1094,9 +1106,59 @@ EXT_CONFIG_SCHEMA = [
     ("skip_versions", list, "List of version strings to skip (e.g. ['1.2.3'])"),
 ]
 
+INSTALLATION_CONFIG_SCHEMA = [
+    (
+        "code_binary",
+        str,
+        "VS Code executable path or command for this installation (default: installation name)",
+    ),
+    (
+        "open_vsx",
+        bool,
+        "Use Open VSX registry for this installation (true/false)",
+    ),
+    (
+        "service_url",
+        str,
+        "Custom Extension Gallery API endpoint URL for this installation",
+    ),
+    (
+        "open_vsx_token",
+        str,
+        "Personal access token for Open VSX Registry authentication",
+    ),
+    (
+        "min_release_age",
+        str,
+        "Minimum release age threshold override (e.g. '24h', '3d', '0')",
+    ),
+    (
+        "include_prerelease",
+        bool,
+        "Allow pre-release versions for this installation (true/false)",
+    ),
+    (
+        "no_code_version_check",
+        bool,
+        "Disable engine version check for this installation (true/false)",
+    ),
+    (
+        "enable_auto_update",
+        bool,
+        "Re-enable auto-update (unpin in extensions.json) after update/install (true/false)",
+    ),
+    (
+        "extensions_dir",
+        str,
+        "Explicit extensions directory containing extensions.json",
+    ),
+]
+
 CONFIG_OPTION_TYPES = {entry[0]: entry[1] for entry in GLOBAL_CONFIG_SCHEMA}
 EXT_OPTION_TYPES = {entry[0]: entry[1] for entry in EXT_CONFIG_SCHEMA}
 EXT_OPTION_KEYS = frozenset(EXT_OPTION_TYPES)
+INSTALLATION_OPTION_TYPES = {entry[0]: entry[1] for entry in INSTALLATION_CONFIG_SCHEMA}
+INSTALLATION_OPTION_KEYS = frozenset(INSTALLATION_OPTION_TYPES)
 
 
 def coerce_config_value(val: object, expected_type: type) -> TomlValue:
@@ -1204,7 +1266,7 @@ def parse_toml_text(text: str) -> dict[str, object]:
 
 def load_config() -> dict[str, object]:
     config_path = get_default_config_path()
-    config: dict[str, object] = {"extensions": {}}
+    config: dict[str, object] = {"extensions": {}, "installations": {}}
     if not os.path.exists(config_path):
         return config
 
@@ -1247,8 +1309,47 @@ def load_config() -> dict[str, object]:
         if isinstance(extensions_dict, dict):
             extensions_dict[ext_id_lower] = norm_ext_cfg
 
+    inst_sections: dict[str, object] = {}
+    if "installations" in parsed and isinstance(parsed["installations"], dict):
+        inst_sections.update(parsed["installations"])
+    if "installation" in parsed and isinstance(parsed["installation"], dict):
+        inst_sections.update(parsed["installation"])
+
+    for inst_name, inst_data in inst_sections.items():
+        if not isinstance(inst_data, dict):
+            continue
+        norm_name = str(inst_name).strip().lower()
+        if not is_valid_installation_name(norm_name):
+            print(
+                f"{Colors.YELLOW}Warning: Invalid installation name '{inst_name}' in config file '{config_path}'. Ignoring.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            continue
+        norm_inst_cfg: dict[str, object] = {}
+        for key, val in inst_data.items():
+            norm_key = key.replace("-", "_")
+            if norm_key not in INSTALLATION_OPTION_TYPES:
+                print(
+                    f"{Colors.YELLOW}Warning: Unknown option '{key}' in [installations.{norm_name}] in '{config_path}'.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                continue
+            try:
+                norm_inst_cfg[norm_key] = coerce_config_value(
+                    val, INSTALLATION_OPTION_TYPES[norm_key]
+                )
+            except ValueError as e:
+                print(
+                    f"{Colors.YELLOW}Warning: Invalid value for 'installations.{norm_name}.{key}' in '{config_path}': {e}. Ignoring.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+
+        installations_dict = config["installations"]
+        if isinstance(installations_dict, dict):
+            installations_dict[norm_name] = norm_inst_cfg
+
     for key, val in parsed.items():
-        if key in ("extensions", "extension"):
+        if key in ("extensions", "extension", "installations", "installation"):
             continue
         norm_key = key.replace("-", "_")
         if norm_key not in CONFIG_OPTION_TYPES:
@@ -1445,9 +1546,13 @@ def redact_config_value(key: str, value: object) -> str:
     return repr(value)
 
 
-def config_table_path(target_type: str, ext_id: str) -> tuple[str, str] | None:
+def config_table_path(target_type: str, target_name: str) -> tuple[str, str] | None:
     """The TOML table an edited key lives in: None for a global setting."""
-    return None if target_type == "global" else ("extensions", ext_id.lower())
+    if target_type == "global":
+        return None
+    if target_type == "installation":
+        return ("installations", target_name.lower())
+    return ("extensions", target_name.lower())
 
 
 def normalize_toml_key(key: object) -> str:
@@ -1490,6 +1595,8 @@ def split_toml_table_header(line: str) -> tuple[str, ...] | None:
     # load_config accepts both spellings, so an edit has to find either.
     if top == "extension":
         top = "extensions"
+    elif top == "installation":
+        top = "installations"
     if len(names) == 1:
         return (top,)
     return (top, ".".join(names[1:]).strip().lower())
@@ -1694,7 +1801,12 @@ def config_edit_took_effect(
     if table is None:
         sections.append(parsed)
     else:
-        for top in ("extensions", "extension"):
+        tops = (
+            ("installations", "installation")
+            if table[0] == "installations"
+            else ("extensions", "extension")
+        )
+        for top in tops:
             entries = parsed.get(top)
             if not isinstance(entries, dict):
                 continue
@@ -1765,6 +1877,14 @@ def update_config_file(
 
 
 EXTENSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$")
+INSTALLATION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def is_valid_installation_name(name: object) -> bool:
+    """Validate whether an installation name matches '[A-Za-z0-9_-]+'."""
+    if not name or not isinstance(name, str):
+        return False
+    return bool(INSTALLATION_NAME_PATTERN.fullmatch(name))
 
 
 def is_valid_extension_id(ext_id: object) -> bool:
@@ -1781,6 +1901,18 @@ def parse_config_key(key: object, validate: bool = True) -> tuple[str, str, str 
     # `validate` is off for get/unset so that entries an older release wrote with
     # a malformed id stay reachable; only `set` refuses to create new ones.
     key_str = str(key).strip()
+    for prefix in ("installations.", "installation."):
+        if key_str.startswith(prefix):
+            rest = key_str[len(prefix) :]
+            if "." in rest:
+                inst_name, prop = rest.rsplit(".", 1)
+                inst_name = inst_name.strip().lower()
+                prop = prop.strip().lower()
+                if not validate or is_valid_installation_name(inst_name):
+                    return ("installation", inst_name, prop)
+                return ("invalid_installation", inst_name, prop)
+            return ("invalid_installation", rest.strip().lower(), None)
+
     key_str = key_str.removeprefix("extensions.")
 
     if "." in key_str:
@@ -1815,13 +1947,26 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
         print(f"{Colors.BOLD}Active Global Overrides:{Colors.ENDC}")
         globals_found = False
         for k in sorted(config.keys()):
-            if k != "extensions":
+            if k not in ("extensions", "installations"):
                 print(
                     f"  {Colors.CYAN}{k:<22}{Colors.ENDC} = {redact_config_value(k, config[k])}"
                 )
                 globals_found = True
         if not globals_found:
             print("  (no global settings overridden)")
+
+        insts_val = config.get("installations")
+        insts = insts_val if isinstance(insts_val, dict) else {}
+        print(f"\n{Colors.BOLD}Active Installations:{Colors.ENDC}")
+        if not insts:
+            print("  (no installations configured)")
+        else:
+            for inst_name in sorted(insts.keys()):
+                print(f"  {Colors.BOLD}{Colors.CYAN}{inst_name}{Colors.ENDC}:")
+                sub_dict = insts[inst_name]
+                if isinstance(sub_dict, dict):
+                    for pk, pv in sorted(sub_dict.items()):
+                        print(f"    {pk} = {redact_config_value(pk, pv)}")
 
         exts_val = config.get("extensions")
         exts = exts_val if isinstance(exts_val, dict) else {}
@@ -1841,6 +1986,12 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
         )
         for key, _type, desc, default in GLOBAL_CONFIG_SCHEMA:
             print(f"  {Colors.CYAN}{key:<22}{Colors.ENDC} {desc} [Default: {default}]")
+
+        print(
+            f"\n{Colors.BOLD}Available Per-Installation Settings{Colors.ENDC} (use 'code-extensions config set installations.<name>.<key> <val>'):"
+        )
+        for key, _type, desc in INSTALLATION_CONFIG_SCHEMA:
+            print(f"  {Colors.CYAN}{key:<22}{Colors.ENDC} {desc}")
 
         print(
             f"\n{Colors.BOLD}Available Per-Extension Rules{Colors.ENDC} (use 'code-extensions config set <pub.name>.<key> <val>'):"
@@ -1910,6 +2061,26 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
+        elif target_type == "installation":
+            insts_val = config.get("installations")
+            insts = insts_val if isinstance(insts_val, dict) else {}
+            prop_key = prop.replace("-", "_") if prop else ""
+            inst_target = insts.get(ext_id.lower())
+            val = inst_target.get(prop_key) if isinstance(inst_target, dict) else None
+            if val is not None:
+                print(val)
+            else:
+                print(
+                    f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        elif target_type == "invalid_installation":
+            print(
+                f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         else:
             exts_val = config.get("extensions")
             exts = exts_val if isinstance(exts_val, dict) else {}
@@ -1941,6 +2112,12 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+        if target_type == "invalid_installation":
+            print(
+                f"{Colors.RED}Error: Invalid installation key '{args.key}'. Expected format 'installations.<name>.<setting>'.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
         raw_val = args.value.strip()
         coerced_val: TomlValue = raw_val
@@ -1961,6 +2138,26 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
                 args.key, norm_key, coerced_val, CONFIG_OPTION_TYPES[norm_key]
             )
             config[norm_key] = stored_val
+        elif target_type == "installation":
+            norm_prop = prop.replace("-", "_") if prop else ""
+            if norm_prop not in INSTALLATION_OPTION_KEYS:
+                print(
+                    f"{Colors.RED}Error: Unknown per-installation setting '{norm_prop}'. Valid keys: {', '.join(sorted(INSTALLATION_OPTION_KEYS))}.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            insts_val = config.get("installations")
+            if not isinstance(insts_val, dict):
+                insts_val = {}
+                config["installations"] = insts_val
+            norm_inst = ext_id.lower()
+            if norm_inst not in insts_val or not isinstance(insts_val[norm_inst], dict):
+                insts_val[norm_inst] = {}
+            stored_val = validate_config_value(
+                args.key, norm_prop, coerced_val, INSTALLATION_OPTION_TYPES[norm_prop]
+            )
+            insts_val[norm_inst][norm_prop] = stored_val
+            norm_key = norm_prop
         else:
             norm_prop = prop.replace("-", "_") if prop else ""
             if norm_prop not in EXT_OPTION_KEYS:
@@ -2006,13 +2203,28 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
 
         target_type, ext_id, prop = parse_config_key(args.key, validate=False)
         changed = False
+        norm_key = ""
 
         if target_type == "global":
             norm_key = ext_id.replace("-", "_")
             if norm_key in config:
                 del config[norm_key]
                 changed = True
-        else:
+        elif target_type == "installation":
+            insts_val = config.get("installations")
+            insts = insts_val if isinstance(insts_val, dict) else {}
+            norm_inst = ext_id.lower()
+            norm_key = prop.replace("-", "_") if prop else ""
+            if (
+                norm_inst in insts
+                and isinstance(insts[norm_inst], dict)
+                and norm_key in insts[norm_inst]
+            ):
+                del insts[norm_inst][norm_key]
+                if not insts[norm_inst]:
+                    del insts[norm_inst]
+                changed = True
+        elif target_type == "extension":
             exts_val = config.get("extensions")
             exts = exts_val if isinstance(exts_val, dict) else {}
             norm_ext_id = ext_id.lower()
@@ -2198,6 +2410,110 @@ def resolve_token_for_service(
     return None
 
 
+class InstallationTarget(NamedTuple):
+    name: str | None
+    config: dict[str, object]
+
+
+def _parse_installation_args(raw: object) -> list[str]:
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            name = part.strip().lower()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def merge_installation_config(
+    config: Mapping[str, object], name: str, inst_cfg: Mapping[str, object]
+) -> dict[str, object]:
+    """Build an effective config dict for one configured installation."""
+    merged = dict(config)
+    merged["code_binary"] = inst_cfg.get("code_binary") or name
+    for key, val in inst_cfg.items():
+        if key != "code_binary":
+            merged[key] = val
+    # If an installation sets a custom service_url without explicitly setting
+    # open_vsx, do not let a global open_vsx=true override it.
+    if "service_url" in inst_cfg and "open_vsx" not in inst_cfg:
+        merged["open_vsx"] = False
+    return merged
+
+
+def resolve_installations(
+    args: object, config: Mapping[str, object]
+) -> list[InstallationTarget]:
+    """Resolve which configured VS Code installation(s) a command should run on."""
+    raw_inst = getattr(args, "installation", None) if args else None
+    requested = _parse_installation_args(raw_inst)
+    if raw_inst is not None and not requested:
+        print(
+            f"{Colors.RED}Error: --installation (-i) requires a non-empty installation name.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    has_code_binary = (
+        args is not None and getattr(args, "code_binary", None) is not None
+    )
+    if requested and has_code_binary:
+        print(
+            f"{Colors.RED}Error: Cannot combine --installation (-i) with --code-binary (-b).{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if has_code_binary:
+        return [InstallationTarget(None, dict(config))]
+
+    installs_val = config.get("installations")
+    installs = installs_val if isinstance(installs_val, dict) else {}
+
+    if requested:
+        if not installs:
+            print(
+                f"{Colors.RED}Error: Unknown installation(s): {', '.join(requested)}. No installations are configured.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        targets: list[InstallationTarget] = []
+        missing: list[str] = []
+        for name in requested:
+            inst_cfg = installs.get(name)
+            if isinstance(inst_cfg, dict):
+                targets.append(
+                    InstallationTarget(
+                        name, merge_installation_config(config, name, inst_cfg)
+                    )
+                )
+            else:
+                missing.append(name)
+        if missing:
+            available = ", ".join(installs.keys()) or "none"
+            print(
+                f"{Colors.RED}Error: Unknown installation(s): {', '.join(missing)}. Configured installations: {available}.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        return targets
+
+    if installs:
+        configured_targets = [
+            InstallationTarget(name, merge_installation_config(config, name, inst_cfg))
+            for name, inst_cfg in installs.items()
+            if isinstance(inst_cfg, dict)
+        ]
+        if configured_targets:
+            return configured_targets
+
+    return [InstallationTarget(None, dict(config))]
+
+
 class ExecutionContext:
     """Resolved runtime options and environment for command execution."""
 
@@ -2233,6 +2549,15 @@ class ExecutionContext:
             resolve_option(
                 getattr(args, "yes", None) if args else None, config, "yes", False
             )
+        )
+        self.enable_auto_update: bool = bool(
+            resolve_option(None, config, "enable_auto_update", False)
+        )
+        raw_ext_dir = resolve_option(None, config, "extensions_dir", None)
+        self.extensions_dir: str | None = (
+            os.path.expanduser(str(raw_ext_dir).strip())
+            if raw_ext_dir is not None and str(raw_ext_dir).strip()
+            else None
         )
         self.target_platform: str = get_local_target_platform()
         exts_val = config.get("extensions")
@@ -2972,6 +3297,172 @@ def download_and_install(
     return failures
 
 
+_DEFAULT_DATA_FOLDERS: dict[str, str] = {
+    "code": ".vscode",
+    "code-insiders": ".vscode-insiders",
+    "code-exploration": ".vscode-exploration",
+    "codium": ".vscode-oss",
+    "vscodium": ".vscode-oss",
+    "codium-insiders": ".vscodium-insiders",
+    "antigravity-ide": ".antigravity-ide",
+    "cursor": ".cursor",
+    "windsurf": ".windsurf",
+}
+
+
+def _extract_extensions_dir_arg(code_binary: Sequence[str]) -> str | None:
+    """Return --extensions-dir from a parsed binary command, if specified."""
+    args = list(code_binary[1:])
+    for i, token in enumerate(args):
+        if token == "--extensions-dir" and i + 1 < len(args):
+            val = args[i + 1].strip()
+            if val:
+                return os.path.expanduser(val)
+        elif token.startswith("--extensions-dir="):
+            val = token.split("=", 1)[1].strip()
+            if val:
+                return os.path.expanduser(val)
+    return None
+
+
+def _data_folder_from_product_json(executable: str) -> str | None:
+    """Read dataFolderName from product.json adjacent to the editor executable."""
+    resolved = shutil.which(executable) or os.path.expanduser(executable)
+    real = os.path.realpath(resolved)
+    cur = os.path.dirname(real)
+    for _ in range(4):
+        for res_dir in ("resources", "Resources"):
+            product_path = os.path.join(cur, res_dir, "app", "product.json")
+            if os.path.isfile(product_path):
+                try:
+                    with open(product_path, encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    return None
+                if isinstance(data, dict):
+                    folder = data.get("dataFolderName")
+                    if isinstance(folder, str) and folder.strip():
+                        return folder.strip()
+                return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def resolve_extensions_dir(
+    code_binary: Sequence[str], configured_dir: str | None = None
+) -> str | None:
+    """Determine the extensions directory containing extensions.json."""
+    if configured_dir and configured_dir.strip():
+        return os.path.expanduser(configured_dir.strip())
+    from_arg = _extract_extensions_dir_arg(code_binary)
+    if from_arg:
+        return from_arg
+    if not code_binary:
+        return None
+    folder = _data_folder_from_product_json(code_binary[0])
+    if folder is None:
+        base = os.path.basename(code_binary[0]).lower()
+        for suffix in (".exe", ".cmd", ".bat"):
+            base = base.removesuffix(suffix)
+        folder = _DEFAULT_DATA_FOLDERS.get(base)
+    if folder:
+        return os.path.expanduser(os.path.join("~", folder, "extensions"))
+    return None
+
+
+def reenable_auto_update(
+    code_binary: Sequence[str],
+    ext_ids: Sequence[str],
+    configured_extensions_dir: str | None = None,
+) -> int:
+    """Clear metadata.pinned in extensions.json for updated/installed extensions.
+
+    VS Code marks extensions installed from a .vsix file as pinned=true, which
+    suppresses its built-in auto-update. Setting pinned=false matches VS Code's
+    own "Enable Auto Update" action. Returns the number of unpinned entries.
+    """
+    if not ext_ids:
+        return 0
+    ext_dir = resolve_extensions_dir(code_binary, configured_extensions_dir)
+    if not ext_dir:
+        print(
+            f"{Colors.YELLOW}Warning: Could not determine extensions directory for auto-update re-enabling; set 'extensions_dir' in config.toml.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        return 0
+    ext_json_path = os.path.join(ext_dir, "extensions.json")
+    if not os.path.isfile(ext_json_path):
+        print(
+            f"{Colors.YELLOW}Warning: '{ext_json_path}' not found; could not re-enable auto-update. Set 'extensions_dir' in config.toml if needed.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        return 0
+
+    try:
+        with open(ext_json_path, encoding="utf-8") as f:
+            entries = json.load(f)
+    except (OSError, ValueError) as e:
+        print(
+            f"{Colors.YELLOW}Warning: Failed to read '{ext_json_path}': {e}{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        return 0
+
+    if not isinstance(entries, list):
+        print(
+            f"{Colors.YELLOW}Warning: Unexpected format in '{ext_json_path}'; could not re-enable auto-update.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        return 0
+
+    target_ids = {eid.strip().lower() for eid in ext_ids if eid.strip()}
+    unpinned = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ident = entry.get("identifier")
+        if not isinstance(ident, dict):
+            continue
+        ext_id = str(ident.get("id") or "").strip().lower()
+        if ext_id not in target_ids:
+            continue
+        metadata = entry.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("pinned") is True:
+            metadata["pinned"] = False
+            unpinned += 1
+
+    if unpinned > 0:
+        tmp_path = f"{ext_json_path}.{os.getpid()}.tmp"
+        replaced = False
+        try:
+            mode = os.stat(ext_json_path).st_mode & 0o777
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(entries, f, separators=(",", ":"))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_path, mode)
+            os.replace(tmp_path, ext_json_path)
+            replaced = True
+        except OSError as e:
+            print(
+                f"{Colors.YELLOW}Warning: Failed to write '{ext_json_path}': {e}{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            return 0
+        finally:
+            if not replaced:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_path)
+        console_print(
+            f"  {Colors.GREEN}✓{Colors.ENDC} Re-enabled auto-update for {unpinned} extension(s)."
+        )
+
+    return unpinned
+
+
 def open_for_download(filepath: str) -> int:
     """Open a download target for writing, refusing to follow a symlink."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -3236,7 +3727,54 @@ def prompt_yes_no(question: str, default: bool = False) -> bool:
         return False
 
 
+def print_installation_header(
+    target: InstallationTarget, index: int, total: int
+) -> None:
+    if total <= 1:
+        return
+    if index > 0:
+        print()
+    label = target.name or f"installation #{index + 1}"
+    print(f"{Colors.BOLD}{Colors.BLUE}==> Installation: {label}{Colors.ENDC}")
+
+
+def run_for_installations(
+    targets: Sequence[InstallationTarget],
+    action: Callable[[dict[str, object]], None],
+) -> None:
+    """Run an action for each installation, continuing past per-target failures."""
+    if len(targets) == 1:
+        action(targets[0].config)
+        return
+
+    failed_targets: list[str] = []
+    for idx, target in enumerate(targets):
+        print_installation_header(target, idx, len(targets))
+        label = target.name or f"installation #{idx + 1}"
+        try:
+            action(target.config)
+        except GalleryQueryError as e:
+            print(f"{Colors.RED}Error ({label}): {e}{Colors.ENDC}", file=sys.stderr)
+            failed_targets.append(label)
+        except SystemExit as e:
+            if e.code in (0, None):
+                raise
+            failed_targets.append(label)
+
+    if failed_targets:
+        print(
+            f"\n{Colors.RED}✗ Failed for installation(s): {', '.join(failed_targets)}.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+    targets = resolve_installations(args, config)
+    run_for_installations(targets, lambda cfg: _install_for_config(args, cfg))
+
+
+def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     ctx = ExecutionContext(args, config)
 
     target_specs = list(args.extensions or [])
@@ -3321,6 +3859,7 @@ def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> No
     )
 
     jobs: list[InstallJob] = []
+    unpinned_candidate_ids: set[str] = set()
     try:
         for ext_id, req_ver in parsed_targets:
             if ext_id in unchecked:
@@ -3492,6 +4031,8 @@ def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> No
 
             # Downgrading to an older version needs --force, just like a
             # re-install of the same version does.
+            if not req_ver:
+                unpinned_candidate_ids.add(full_id)
             jobs.append(
                 InstallJob(
                     display_id=full_id,
@@ -3520,6 +4061,15 @@ def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> No
     finally:
         # An exit or Ctrl-C mid-batch must not leak the private temp directory;
         discard_download_dir(download_dir_resolved, download_dir_is_temp)
+
+    failed_set = set(failures)
+    to_reenable = [
+        job.display_id
+        for job in jobs
+        if job.display_id in unpinned_candidate_ids and job.display_id not in failed_set
+    ]
+    if ctx.enable_auto_update and to_reenable:
+        reenable_auto_update(ctx.code_binary, to_reenable, ctx.extensions_dir)
 
     if failures:
         print(
@@ -3938,13 +4488,20 @@ def resolve_installed_targets(
     return resolved
 
 
-def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+def _run_update_for_config(
+    args: argparse.Namespace, config: Mapping[str, object]
+) -> None:
     unchecked: list[str] = []
     update_extensions(args, config, unchecked)
     # The extensions that could be checked were updated; the rest still make
     # the run a failure.
     if unchecked:
         sys.exit(1)
+
+
+def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+    targets = resolve_installations(args, config)
+    run_for_installations(targets, lambda cfg: _run_update_for_config(args, cfg))
 
 
 def update_extensions(
@@ -4088,6 +4645,11 @@ def update_extensions(
         # same as install: `clean` is a backstop, not the plan.
         discard_download_dir(download_dir_resolved, download_dir_is_temp)
 
+    failed_set = set(failures)
+    succeeded_ids = [job.display_id for job in jobs if job.display_id not in failed_set]
+    if ctx.enable_auto_update and succeeded_ids:
+        reenable_auto_update(ctx.code_binary, succeeded_ids, ctx.extensions_dir)
+
     if failures:
         print(
             f"{Colors.RED}✗ {len(failures)} of the selected extension(s) failed to update.{Colors.ENDC}",
@@ -4154,6 +4716,11 @@ def select_removals(installed_exts: Mapping[str, str]) -> list[str]:
 
 
 def handle_remove(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+    targets = resolve_installations(args, config)
+    run_for_installations(targets, lambda cfg: _remove_for_config(args, cfg))
+
+
+def _remove_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     ctx = ExecutionContext(args, config)
 
     installed_exts = get_installed_extensions(ctx.code_binary)
@@ -4272,7 +4839,78 @@ def print_outdated(
         )
 
 
+def _collect_quiet_list_ids(
+    args: argparse.Namespace, config: Mapping[str, object], out_ids: set[str]
+) -> None:
+    ctx = ExecutionContext(args, config)
+    installed_exts = get_installed_extensions(ctx.code_binary)
+    if not installed_exts:
+        return
+    ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
+    if args.query:
+        q = args.query.strip().lower()
+        ext_items = [item for item in ext_items if q in item[0]]
+    if args.outdated:
+        unchecked: list[str] = []
+        updates = check_updates(
+            dict(ext_items),
+            ctx.target_platform,
+            vscode_version=ctx.vscode_version,
+            include_prerelease=ctx.include_prerelease,
+            min_release_age=ctx.min_release_age,
+            extensions_config=ctx.extensions_config,
+            cli_include_prerelease_override=bool(
+                getattr(args, "include_prerelease", None)
+            ),
+            cli_min_release_age_override=getattr(args, "min_release_age", None)
+            is not None,
+            service_url=ctx.service_url,
+            token=ctx.token,
+            unchecked=unchecked,
+        )
+        if unchecked:
+            report_unchecked(unchecked)
+        update_ids = {u["id"] for u in updates}
+        out_ids.update(item[0] for item in ext_items if item[0] in update_ids)
+        if unchecked:
+            sys.exit(1)
+        return
+    out_ids.update(ext_id for ext_id, _ in ext_items)
+
+
 def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+    targets = resolve_installations(args, config)
+    if len(targets) == 1:
+        _list_for_config(args, targets[0].config)
+        return
+
+    if args.quiet:
+        collected: set[str] = set()
+        failed_targets: list[str] = []
+        for idx, target in enumerate(targets):
+            label = target.name or f"installation #{idx + 1}"
+            try:
+                _collect_quiet_list_ids(args, target.config, collected)
+            except GalleryQueryError as e:
+                print(
+                    f"{Colors.RED}Error ({label}): {e}{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                failed_targets.append(label)
+            except SystemExit as e:
+                if e.code in (0, None):
+                    raise
+                failed_targets.append(label)
+        for ext_id in sorted(collected):
+            print(ext_id)
+        if failed_targets:
+            sys.exit(1)
+        return
+
+    run_for_installations(targets, lambda cfg: _list_for_config(args, cfg))
+
+
+def _list_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     ctx = ExecutionContext(args, config)
     installed_exts = get_installed_extensions(ctx.code_binary)
 
@@ -4317,6 +4955,7 @@ def show_search_item_info(
     info_args = argparse.Namespace(
         extension=item["id"],
         code_binary=getattr(args, "code_binary", None),
+        installation=getattr(args, "installation", None),
         service_url=getattr(args, "service_url", None),
         open_vsx=getattr(args, "open_vsx", None),
         open_vsx_token=getattr(args, "open_vsx_token", None),
@@ -4367,6 +5006,7 @@ def install_search_items(
         min_release_age=getattr(args, "min_release_age", None),
         force=False,
         code_binary=getattr(args, "code_binary", None),
+        installation=getattr(args, "installation", None),
         service_url=getattr(args, "service_url", None),
         open_vsx=getattr(args, "open_vsx", None),
         open_vsx_token=getattr(args, "open_vsx_token", None),
@@ -4388,10 +5028,12 @@ def interactive_search_flow(
         return
 
     if installed_exts is None:
-        code_binary = parse_code_binary(
-            resolve_option(args.code_binary, config, "code_binary", "code")
-        )
-        installed_exts = get_installed_extensions(code_binary, ignore_errors=True)
+        installed_exts = {}
+        for target in resolve_installations(args, config):
+            t_ctx = ExecutionContext(args, target.config)
+            installed_exts.update(
+                get_installed_extensions(t_ctx.code_binary, ignore_errors=True)
+            )
     # Bound to its own name so the row renderer below closes over the resolved
     # mapping rather than the still-optional parameter.
     installed_ids = installed_exts
@@ -4475,7 +5117,8 @@ def interactive_search_flow(
 
 
 def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    ctx = ExecutionContext(args, config)
+    targets = resolve_installations(args, config)
+    ctx = ExecutionContext(args, targets[0].config)
 
     if not args.quiet:
         print(
@@ -4507,7 +5150,12 @@ def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> Non
             print(r["id"])
         return
 
-    installed_exts = get_installed_extensions(ctx.code_binary, ignore_errors=True)
+    installed_exts: dict[str, str] = {}
+    for target in targets:
+        t_ctx = ExecutionContext(args, target.config)
+        installed_exts.update(
+            get_installed_extensions(t_ctx.code_binary, ignore_errors=True)
+        )
 
     if HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
         interactive_search_flow(results, config, args, installed_exts=installed_exts)
@@ -4541,7 +5189,8 @@ def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> Non
 
 
 def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    ctx = ExecutionContext(args, config)
+    targets = resolve_installations(args, config)
+    ctx = ExecutionContext(args, targets[0].config)
 
     ext_id = args.extension.strip().lower()
     if "@" in ext_id:
@@ -4648,14 +5297,18 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
 
     # Almost everything reported here is gallery metadata, so a missing or
     # broken 'code' binary costs the installed-version line, not the command.
-    installed_exts, installed_error = query_installed_extensions(ctx.code_binary)
-    installed_ver = installed_exts.get(full_id)
-    if installed_error:
-        installed_status = f"{Colors.YELLOW}Unknown (cannot query VS Code){Colors.ENDC}"
-    elif installed_ver:
-        installed_status = f"{Colors.GREEN}Installed (v{installed_ver}){Colors.ENDC}"
-    else:
-        installed_status = f"{Colors.YELLOW}Not installed{Colors.ENDC}"
+    target_statuses: list[tuple[str, str]] = []
+    for idx, target in enumerate(targets):
+        t_ctx = ExecutionContext(args, target.config)
+        t_exts, t_err = query_installed_extensions(t_ctx.code_binary)
+        t_ver = t_exts.get(full_id)
+        if t_err:
+            t_status = f"{Colors.YELLOW}Unknown (cannot query VS Code){Colors.ENDC}"
+        elif t_ver:
+            t_status = f"{Colors.GREEN}Installed (v{t_ver}){Colors.ENDC}"
+        else:
+            t_status = f"{Colors.YELLOW}Not installed{Colors.ENDC}"
+        target_statuses.append((target.name or f"installation #{idx + 1}", t_status))
 
     repo_url = version_property(
         latest_ver_obj, "Microsoft.VisualStudio.Services.Links.Source"
@@ -4698,7 +5351,14 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         print(
             f"  {Colors.BOLD}Eligible Ver:{Colors.ENDC} {Colors.GREEN}v{eligible_ver}{Colors.ENDC} ({Colors.GREEN}latest{Colors.ENDC})"
         )
-    print(f"  {Colors.BOLD}Status:{Colors.ENDC}      {installed_status}")
+    if len(targets) == 1:
+        print(f"  {Colors.BOLD}Status:{Colors.ENDC}      {target_statuses[0][1]}")
+    else:
+        for idx, (label, t_status) in enumerate(target_statuses):
+            prefix = (
+                f"  {Colors.BOLD}Status:{Colors.ENDC}     " if idx == 0 else " " * 14
+            )
+            print(f"{prefix} {Colors.CYAN}{label}{Colors.ENDC}: {t_status}")
     print(f"  {Colors.BOLD}Pricing:{Colors.ENDC}     {pricing}")
     print(f"  {Colors.BOLD}Categories:{Colors.ENDC}  {cat_str}")
     if repo_url:
@@ -4885,8 +5545,11 @@ def _valued(
     default: object = None,
     type: Callable[[str], object] | None = None,
     dest: str | None = None,
+    action: str | None = None,
 ) -> CliOption:
     kwargs: AddArgumentKwargs = {"default": default}
+    if action is not None:
+        kwargs["action"] = action
     if type is not None:
         kwargs["type"] = type
     if dest is not None:
@@ -4903,6 +5566,13 @@ GLOBAL_OPTIONS = (
         "Path to VS Code binary/executable or its fork (default: code)",
         "VS Code executable binary or fork",
         ("binary", "_files"),
+    ),
+    _valued(
+        ("-i", "--installation"),
+        "Configured installation name to target (repeatable or comma-separated; default: all configured)",
+        "Configured installation name to target",
+        ("name", ""),
+        action="append",
     ),
     _valued(
         ("-s", "--service-url"),

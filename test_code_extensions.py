@@ -4633,5 +4633,706 @@ class TestColorsEnableFlag(unittest.TestCase):
         self.assertIs(ce.Colors._enabled, False)
 
 
+# =====================================================================
+# Multi-Installation Config, Resolution, and Auto-Update Tests
+# =====================================================================
+class TestInstallationsConfig(unittest.TestCase):
+    def test_load_config_parses_installations_and_warns_on_bad_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = os.path.join(tmp_dir, "config.toml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(
+                    'min-release-age = "12h"\n'
+                    "\n"
+                    "[installations.code]\n"
+                    'code-binary = "/usr/bin/code"\n'
+                    "enable-auto-update = true\n"
+                    "\n"
+                    "[installation.antigravity-ide]\n"
+                    'code-binary = "~/opt/antigravity-ide/bin/antigravity-ide --disable-telemetry"\n'
+                    "open-vsx = true\n"
+                    "enable-auto-update = false\n"
+                    "unknown-inst-key = 123\n"
+                    "\n"
+                    '[installations."bad.name"]\n'
+                    'code-binary = "nope"\n'
+                )
+
+            with (
+                patch.object(ce, "get_default_config_path", return_value=config_path),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                cfg = ce.load_config()
+
+        installs = cfg["installations"]
+        assert isinstance(installs, dict)
+        self.assertEqual(sorted(installs), ["antigravity-ide", "code"])
+        self.assertEqual(
+            installs["code"],
+            {"code_binary": "/usr/bin/code", "enable_auto_update": True},
+        )
+        self.assertEqual(
+            installs["antigravity-ide"],
+            {
+                "code_binary": "~/opt/antigravity-ide/bin/antigravity-ide --disable-telemetry",
+                "open_vsx": True,
+                "enable_auto_update": False,
+            },
+        )
+        self.assertIn("unknown-inst-key", err.getvalue().lower())
+        self.assertIn("bad.name", err.getvalue())
+
+    def test_parse_config_key_installations(self) -> None:
+        self.assertEqual(
+            ce.parse_config_key("installations.code.enable_auto_update"),
+            ("installation", "code", "enable_auto_update"),
+        )
+        self.assertEqual(
+            ce.parse_config_key("installation.antigravity-ide.open-vsx"),
+            ("installation", "antigravity-ide", "open-vsx"),
+        )
+        self.assertEqual(
+            ce.parse_config_key("installations.bad.name.enable_auto_update"),
+            ("invalid_installation", "bad.name", "enable_auto_update"),
+        )
+        self.assertEqual(
+            ce.parse_config_key("installations.code"),
+            ("invalid_installation", "code", None),
+        )
+        self.assertEqual(
+            ce.parse_config_key(
+                "installations.bad.name.enable_auto_update", validate=False
+            ),
+            ("installation", "bad.name", "enable_auto_update"),
+        )
+
+    def test_handle_config_installations_lifecycle_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = os.path.join(tmp_dir, "config.toml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write('# Keep this comment\nmin-release-age = "12h"\n')
+
+            with (
+                patch.object(ce, "get_default_config_path", return_value=config_path),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                config = ce.load_config()
+                ce.handle_config(
+                    argparse.Namespace(
+                        action="set",
+                        key="installations.code.enable_auto_update",
+                        value="true",
+                    ),
+                    config,
+                )
+                ce.handle_config(
+                    argparse.Namespace(
+                        action="set",
+                        key="installations.antigravity-ide.open_vsx",
+                        value="true",
+                    ),
+                    config,
+                )
+                ce.handle_config(
+                    argparse.Namespace(
+                        action="set",
+                        key="installations.antigravity-ide.open_vsx_token",
+                        value="secret-inst-token",
+                    ),
+                    config,
+                )
+
+                reloaded = ce.load_config()
+                with contextlib.redirect_stdout(io.StringIO()) as get_out:
+                    ce.handle_config(
+                        argparse.Namespace(
+                            action="get",
+                            key="installations.code.enable_auto_update",
+                            value=None,
+                        ),
+                        reloaded,
+                    )
+                self.assertEqual(get_out.getvalue().strip(), "True")
+
+                with contextlib.redirect_stdout(io.StringIO()) as list_out:
+                    ce.handle_config(
+                        argparse.Namespace(action="list", key=None, value=None),
+                        reloaded,
+                    )
+                self.assertIn("Active Installations", list_out.getvalue())
+                self.assertIn("antigravity-ide", list_out.getvalue())
+                self.assertNotIn("secret-inst-token", list_out.getvalue())
+
+                ce.handle_config(
+                    argparse.Namespace(
+                        action="unset",
+                        key="installations.code.enable_auto_update",
+                        value=None,
+                    ),
+                    reloaded,
+                )
+
+            with open(config_path, encoding="utf-8") as f:
+                final_text = f.read()
+            self.assertIn("# Keep this comment", final_text)
+            self.assertNotIn("[installations.code]", final_text)
+            self.assertIn("[installations.antigravity-ide]", final_text)
+
+    def test_handle_config_set_rejects_invalid_installation_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = os.path.join(tmp_dir, "config.toml")
+            with (
+                patch.object(ce, "get_default_config_path", return_value=config_path),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as cm,
+            ):
+                ce.handle_config(
+                    argparse.Namespace(
+                        action="set",
+                        key="installations.bad.name.enable_auto_update",
+                        value="true",
+                    ),
+                    {"extensions": {}, "installations": {}},
+                )
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("Invalid installation key", err.getvalue())
+
+
+class TestResolveInstallations(unittest.TestCase):
+    def _sample_config(self) -> dict[str, object]:
+        return {
+            "min_release_age": "12h",
+            "open_vsx": True,
+            "code_binary": "legacy-global-bin",
+            "extensions": {},
+            "installations": {
+                "code": {
+                    "service_url": "https://marketplace.visualstudio.com/_apis/public/gallery",
+                    "enable_auto_update": True,
+                },
+                "antigravity-ide": {
+                    "code_binary": "~/opt/antigravity-ide/bin/antigravity-ide --disable-telemetry",
+                    "open_vsx": True,
+                    "enable_auto_update": False,
+                },
+            },
+        }
+
+    def test_no_installations_returns_single_implicit_target(self) -> None:
+        cfg = {"min_release_age": "24h", "extensions": {}, "installations": {}}
+        args = argparse.Namespace(code_binary=None, installation=None)
+        targets = ce.resolve_installations(args, cfg)
+        self.assertEqual(len(targets), 1)
+        self.assertIsNone(targets[0].name)
+        self.assertEqual(targets[0].config["min_release_age"], "24h")
+
+    def test_returns_all_configured_installations_with_merged_overrides(self) -> None:
+        cfg = self._sample_config()
+        args = argparse.Namespace(code_binary=None, installation=None)
+        targets = ce.resolve_installations(args, cfg)
+        self.assertEqual([t.name for t in targets], ["code", "antigravity-ide"])
+
+        # Omitted code_binary defaults to installation name, not global code_binary.
+        self.assertEqual(targets[0].config["code_binary"], "code")
+        # service_url on installation suppresses inherited global open_vsx=True.
+        self.assertFalse(targets[0].config["open_vsx"])
+        self.assertTrue(targets[0].config["enable_auto_update"])
+        self.assertEqual(targets[0].config["min_release_age"], "12h")
+
+        self.assertEqual(
+            targets[1].config["code_binary"],
+            "~/opt/antigravity-ide/bin/antigravity-ide --disable-telemetry",
+        )
+        self.assertTrue(targets[1].config["open_vsx"])
+        self.assertFalse(targets[1].config["enable_auto_update"])
+
+    def test_installation_filter_repeatable_and_comma_separated(self) -> None:
+        cfg = self._sample_config()
+        args = argparse.Namespace(
+            code_binary=None, installation=["antigravity-ide,code", "code"]
+        )
+        targets = ce.resolve_installations(args, cfg)
+        self.assertEqual([t.name for t in targets], ["antigravity-ide", "code"])
+
+        single_args = argparse.Namespace(code_binary=None, installation=["code"])
+        single = ce.resolve_installations(single_args, cfg)
+        self.assertEqual([t.name for t in single], ["code"])
+
+    def test_unknown_installation_exits_2(self) -> None:
+        cfg = self._sample_config()
+        args = argparse.Namespace(code_binary=None, installation=["cursor"])
+        with (
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce.resolve_installations(args, cfg)
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("cursor", err.getvalue())
+
+    def test_combining_installation_and_code_binary_exits_2(self) -> None:
+        cfg = self._sample_config()
+        args = argparse.Namespace(code_binary="codium", installation=["code"])
+        with (
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce.resolve_installations(args, cfg)
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("Cannot combine", err.getvalue())
+
+    def test_explicit_code_binary_overrides_configured_installations(self) -> None:
+        cfg = self._sample_config()
+        args = argparse.Namespace(code_binary="vscodium", installation=None)
+        targets = ce.resolve_installations(args, cfg)
+        self.assertEqual(len(targets), 1)
+        self.assertIsNone(targets[0].name)
+
+
+class TestAutoUpdateReenable(unittest.TestCase):
+    def test_resolve_extensions_dir_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_home = os.path.join(tmp_dir, "home")
+            app_root = os.path.join(tmp_dir, "opt", "my-ide")
+            bin_path = os.path.join(app_root, "bin", "my-ide")
+            prod_path = os.path.join(app_root, "resources", "app", "product.json")
+            os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+            os.makedirs(os.path.dirname(prod_path), exist_ok=True)
+            with open(bin_path, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            with open(prod_path, "w", encoding="utf-8") as f:
+                json.dump({"dataFolderName": ".my-custom-ide"}, f)
+
+            # 1. Explicit configured_dir wins over CLI flag and product.json
+            self.assertEqual(
+                ce.resolve_extensions_dir(
+                    [bin_path, "--extensions-dir", "/cli/ext"], "/cfg/ext"
+                ),
+                "/cfg/ext",
+            )
+            # 2. --extensions-dir CLI flag wins over product.json
+            self.assertEqual(
+                ce.resolve_extensions_dir([bin_path, "--extensions-dir=/cli/ext"]),
+                "/cli/ext",
+            )
+            self.assertEqual(
+                ce.resolve_extensions_dir([bin_path, "--extensions-dir", "/cli/ext"]),
+                "/cli/ext",
+            )
+            # 3. product.json dataFolderName
+            with patch.dict(os.environ, {"HOME": fake_home}):
+                self.assertEqual(
+                    ce.resolve_extensions_dir([bin_path]),
+                    os.path.join(fake_home, ".my-custom-ide", "extensions"),
+                )
+                # 4. Basename fallback when no product.json exists
+                self.assertEqual(
+                    ce.resolve_extensions_dir(["/nonexistent/bin/antigravity-ide"]),
+                    os.path.join(fake_home, ".antigravity-ide", "extensions"),
+                )
+                self.assertEqual(
+                    ce.resolve_extensions_dir(["/nonexistent/bin/code"]),
+                    os.path.join(fake_home, ".vscode", "extensions"),
+                )
+
+    def test_reenable_auto_update_unpins_only_target_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ext_json = os.path.join(tmp_dir, "extensions.json")
+            original = [
+                {
+                    "identifier": {"id": "ms-python.python"},
+                    "version": "2024.2.0",
+                    "metadata": {"pinned": True, "source": "vsix"},
+                },
+                {
+                    "identifier": {"id": "other.pinned"},
+                    "version": "1.0.0",
+                    "metadata": {"pinned": True, "source": "vsix"},
+                },
+                {
+                    "identifier": {"id": "already.unpinned"},
+                    "version": "1.0.0",
+                    "metadata": {"pinned": False, "source": "gallery"},
+                },
+            ]
+            with open(ext_json, "w", encoding="utf-8") as f:
+                json.dump(original, f)
+
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                count = ce.reenable_auto_update(
+                    ["code"],
+                    ["MS-Python.Python", "already.unpinned", "missing.ext"],
+                    configured_extensions_dir=tmp_dir,
+                )
+
+            self.assertEqual(count, 1)
+            self.assertIn("Re-enabled auto-update for 1 extension(s).", out.getvalue())
+
+            with open(ext_json, encoding="utf-8") as f:
+                updated = json.load(f)
+            by_id = {e["identifier"]["id"]: e for e in updated}
+            self.assertFalse(by_id["ms-python.python"]["metadata"]["pinned"])
+            self.assertTrue(by_id["other.pinned"]["metadata"]["pinned"])
+            self.assertFalse(by_id["already.unpinned"]["metadata"]["pinned"])
+
+    def test_reenable_auto_update_warns_when_missing_or_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(
+                    ce.reenable_auto_update(
+                        ["code"],
+                        ["ms-python.python"],
+                        configured_extensions_dir=tmp_dir,
+                    ),
+                    0,
+                )
+            self.assertIn("not found", err.getvalue())
+
+            ext_json = os.path.join(tmp_dir, "extensions.json")
+            with open(ext_json, "w", encoding="utf-8") as f:
+                f.write("{broken json")
+            with contextlib.redirect_stderr(io.StringIO()) as err2:
+                self.assertEqual(
+                    ce.reenable_auto_update(
+                        ["code"],
+                        ["ms-python.python"],
+                        configured_extensions_dir=tmp_dir,
+                    ),
+                    0,
+                )
+            self.assertIn("Failed to read", err2.getvalue())
+
+
+class TestMultiInstallationCommands(unittest.TestCase):
+    def _multi_config(self, code_ext_dir: str, ag_ext_dir: str) -> dict[str, object]:
+        return {
+            "min_release_age": "12h",
+            "extensions": {},
+            "installations": {
+                "code": {
+                    "code_binary": "/usr/bin/code",
+                    "enable_auto_update": True,
+                    "extensions_dir": code_ext_dir,
+                },
+                "antigravity-ide": {
+                    "code_binary": "/opt/antigravity-ide/bin/antigravity-ide",
+                    "open_vsx": True,
+                    "enable_auto_update": False,
+                    "extensions_dir": ag_ext_dir,
+                },
+            },
+        }
+
+    def test_handle_update_updates_both_installations_and_unpins_selectively(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            code_dir = os.path.join(tmp_dir, "code-ext")
+            ag_dir = os.path.join(tmp_dir, "ag-ext")
+            os.makedirs(code_dir)
+            os.makedirs(ag_dir)
+            for d in (code_dir, ag_dir):
+                with open(
+                    os.path.join(d, "extensions.json"), "w", encoding="utf-8"
+                ) as f:
+                    json.dump(
+                        [
+                            {
+                                "identifier": {"id": "ms-python.python"},
+                                "version": "2024.2.0",
+                                "metadata": {"pinned": True, "source": "vsix"},
+                            }
+                        ],
+                        f,
+                    )
+
+            cfg = self._multi_config(code_dir, ag_dir)
+            installed_calls: list[list[str]] = []
+            service_urls_seen: list[str] = []
+
+            def fake_installed(
+                code_binary: str | Sequence[str] = "code",
+                ignore_errors: bool = False,
+            ) -> dict[str, str]:
+                installed_calls.append(ce.parse_code_binary(code_binary))
+                return {"ms-python.python": "2024.1.0"}
+
+            def fake_check_updates(*_args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                service_urls_seen.append(kwargs["service_url"])
+                return [make_mock_update()]
+
+            args = argparse.Namespace(
+                code_binary=None,
+                installation=None,
+                service_url=None,
+                open_vsx=None,
+                open_vsx_token=None,
+                extensions=[],
+                include_prerelease=None,
+                no_code_version_check=None,
+                dry_run=False,
+                download_dir=None,
+                yes=True,
+                min_release_age=None,
+            )
+            with (
+                patch.object(
+                    ce, "get_installed_extensions", side_effect=fake_installed
+                ),
+                patch.object(ce, "get_vscode_version", return_value="1.85.0"),
+                patch.object(ce, "check_updates", side_effect=fake_check_updates),
+                patch.object(ce, "download_vsix"),
+                patch.object(ce, "run_code_cmd"),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                ce.handle_update(args, cfg)
+
+            self.assertEqual(
+                installed_calls,
+                [["/usr/bin/code"], ["/opt/antigravity-ide/bin/antigravity-ide"]],
+            )
+            self.assertEqual(
+                service_urls_seen,
+                [ce.DEFAULT_SERVICE_URL, ce.OPEN_VSX_SERVICE_URL],
+            )
+            self.assertIn("==> Installation: code", out.getvalue())
+            self.assertIn("==> Installation: antigravity-ide", out.getvalue())
+
+            with open(os.path.join(code_dir, "extensions.json"), encoding="utf-8") as f:
+                code_entries = json.load(f)
+            with open(os.path.join(ag_dir, "extensions.json"), encoding="utf-8") as f:
+                ag_entries = json.load(f)
+            self.assertFalse(code_entries[0]["metadata"]["pinned"])
+            self.assertTrue(ag_entries[0]["metadata"]["pinned"])
+
+    def test_handle_update_continues_past_first_installation_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            code_dir = os.path.join(tmp_dir, "code-ext")
+            ag_dir = os.path.join(tmp_dir, "ag-ext")
+            os.makedirs(code_dir)
+            os.makedirs(ag_dir)
+            cfg = self._multi_config(code_dir, ag_dir)
+
+            seen_binaries: list[list[str]] = []
+
+            def fake_installed(
+                code_binary: str | Sequence[str] = "code",
+                ignore_errors: bool = False,
+            ) -> dict[str, str]:
+                parsed = ce.parse_code_binary(code_binary)
+                seen_binaries.append(parsed)
+                if parsed == ["/usr/bin/code"]:
+                    raise SystemExit(1)
+                return {"ms-python.python": "2024.2.0"}
+
+            args = argparse.Namespace(
+                code_binary=None,
+                installation=None,
+                service_url=None,
+                open_vsx=None,
+                open_vsx_token=None,
+                extensions=[],
+                include_prerelease=None,
+                no_code_version_check=None,
+                dry_run=False,
+                download_dir=None,
+                yes=True,
+                min_release_age=None,
+            )
+            with (
+                patch.object(
+                    ce, "get_installed_extensions", side_effect=fake_installed
+                ),
+                patch.object(ce, "get_vscode_version", return_value="1.85.0"),
+                patch.object(ce, "check_updates", return_value=[]),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as cm,
+            ):
+                ce.handle_update(args, cfg)
+
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(
+                seen_binaries,
+                [["/usr/bin/code"], ["/opt/antigravity-ide/bin/antigravity-ide"]],
+            )
+            self.assertIn("code", err.getvalue())
+
+    def test_handle_install_unpins_only_unpinned_specs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            code_dir = os.path.join(tmp_dir, "code-ext")
+            os.makedirs(code_dir)
+            with open(
+                os.path.join(code_dir, "extensions.json"), "w", encoding="utf-8"
+            ) as f:
+                json.dump(
+                    [
+                        {
+                            "identifier": {"id": "pub.unpinned"},
+                            "version": "1.0.0",
+                            "metadata": {"pinned": True, "source": "vsix"},
+                        },
+                        {
+                            "identifier": {"id": "pub.exact"},
+                            "version": "1.0.0",
+                            "metadata": {"pinned": True, "source": "vsix"},
+                        },
+                    ],
+                    f,
+                )
+
+            cfg = {
+                "min_release_age": "0",
+                "extensions": {},
+                "installations": {
+                    "code": {
+                        "code_binary": "/usr/bin/code",
+                        "enable_auto_update": True,
+                        "extensions_dir": code_dir,
+                    }
+                },
+            }
+            gallery = {
+                "pub.unpinned": {
+                    "extensionName": "unpinned",
+                    "publisher": {"publisherName": "pub"},
+                    "versions": [
+                        {
+                            "version": "1.0.0",
+                            "lastUpdated": "2024-01-01T00:00:00Z",
+                            "files": [],
+                        }
+                    ],
+                },
+                "pub.exact": {
+                    "extensionName": "exact",
+                    "publisher": {"publisherName": "pub"},
+                    "versions": [
+                        {
+                            "version": "1.0.0",
+                            "lastUpdated": "2024-01-01T00:00:00Z",
+                            "files": [],
+                        }
+                    ],
+                },
+            }
+            args = argparse.Namespace(
+                code_binary=None,
+                installation=None,
+                service_url=None,
+                open_vsx=None,
+                open_vsx_token=None,
+                extensions=["pub.unpinned", "pub.exact@1.0.0"],
+                file=None,
+                include_prerelease=None,
+                no_code_version_check=True,
+                download_dir=None,
+                yes=True,
+                min_release_age="0",
+                force=False,
+            )
+            with (
+                patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+                patch.object(ce, "get_installed_extensions", return_value={}),
+                patch.object(ce, "download_vsix"),
+                patch.object(ce, "run_code_cmd"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ce.handle_install(args, cfg)
+
+            with open(os.path.join(code_dir, "extensions.json"), encoding="utf-8") as f:
+                entries = {e["identifier"]["id"]: e for e in json.load(f)}
+            self.assertFalse(entries["pub.unpinned"]["metadata"]["pinned"])
+            self.assertTrue(entries["pub.exact"]["metadata"]["pinned"])
+
+    def test_handle_list_and_info_multi_installation(self) -> None:
+        cfg = self._multi_config("/tmp/c", "/tmp/a")
+
+        def fake_installed(
+            code_binary: str | Sequence[str] = "code",
+            ignore_errors: bool = False,
+        ) -> dict[str, str]:
+            if ce.parse_code_binary(code_binary) == ["/usr/bin/code"]:
+                return {"shared.ext": "1.0.0", "only.code": "2.0.0"}
+            return {"shared.ext": "1.0.0", "only.ag": "3.0.0"}
+
+        def fake_query_installed(
+            code_binary: str | Sequence[str] = "code",
+        ) -> tuple[dict[str, str], str | None]:
+            return fake_installed(code_binary), None
+
+        # Quiet list deduplicates across installations
+        quiet_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            query=None,
+            outdated=False,
+            quiet=True,
+            include_prerelease=None,
+            no_code_version_check=None,
+            min_release_age=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+        )
+        with (
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            contextlib.redirect_stdout(io.StringIO()) as q_out,
+        ):
+            ce.handle_list(quiet_args, cfg)
+        self.assertEqual(
+            q_out.getvalue().splitlines(),
+            ["only.ag", "only.code", "shared.ext"],
+        )
+
+        # Standard list shows per-installation headers
+        std_args = argparse.Namespace(**{**vars(quiet_args), "quiet": False})
+        with (
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            contextlib.redirect_stdout(io.StringIO()) as s_out,
+        ):
+            ce.handle_list(std_args, cfg)
+        self.assertIn("==> Installation: code", s_out.getvalue())
+        self.assertIn("==> Installation: antigravity-ide", s_out.getvalue())
+
+        # Info shows per-installation status
+        gallery = {
+            "only.code": {
+                "extensionName": "code",
+                "displayName": "Only Code",
+                "shortDescription": "desc",
+                "publisher": {"publisherName": "only", "displayName": "Only"},
+                "versions": [
+                    {
+                        "version": "2.0.0",
+                        "lastUpdated": "2024-01-01T00:00:00Z",
+                    }
+                ],
+                "categories": [],
+            }
+        }
+        info_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extension="only.code",
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            min_release_age="0",
+            include_prerelease=None,
+            no_code_version_check=True,
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(
+                ce, "query_installed_extensions", side_effect=fake_query_installed
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as i_out,
+        ):
+            ce.handle_info(info_args, cfg)
+        plain_info = ce.ANSI_ESCAPE.sub("", i_out.getvalue())
+        self.assertIn("code: Installed (v2.0.0)", plain_info)
+        self.assertIn("antigravity-ide: Not installed", plain_info)
+
+
 if __name__ == "__main__":
     unittest.main()
