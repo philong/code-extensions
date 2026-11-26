@@ -37,7 +37,7 @@ Required for this tool's version guarantees to hold: the built-in auto-update in
 
 Optionally also `"extensions.autoCheckUpdates": false` - that only silences the "update available" indicator.
 
-If an editor supports `extensions.autoUpdateDelay` natively and you still want its built-in auto-update enabled after `code-extensions` updates an extension (`.vsix` installs normally leave extensions pinned), set `enable-auto-update = true` globally or per installation in `config.toml`. Editors without `extensions.autoUpdateDelay` should keep the default `false` and rely solely on `code-extensions`.
+Installing a `.vsix` normally makes VS Code turn that extension's auto-update off. `code-extensions` restores the previous per-extension auto-update state after an install or update instead, so an extension you left auto-updating keeps doing so (see [Auto-update state](#auto-update-state)).
 
 ---
 
@@ -170,7 +170,7 @@ code-extensions config set min_release_age 3d
 code-extensions config set code_binary codium
 code-extensions config set charliermarsh.ruff.min_release_age 12h
 code-extensions config set ms-python.python.ignore true
-code-extensions config set installations.code.enable_auto_update true
+code-extensions config set installations.code.open_vsx true
 code-extensions config get min_release_age
 code-extensions config unset charliermarsh.ruff.min_release_age
 ```
@@ -226,16 +226,13 @@ download-dir = "~/Downloads"
 vsix-cache-max-age = "7d"      # Keep downloaded .vsix files this long after last use (0 disables)
 yes = false
 open-vsx = false
-enable-auto-update = false     # Clear .vsix pin in extensions.json after update/install
 
 [installations.code]
 code-binary = "/usr/bin/code"
-enable-auto-update = true      # Safe when the editor honors extensions.autoUpdateDelay
 
 [installations.antigravity-ide]
 code-binary = "~/opt/antigravity-ide/bin/antigravity-ide --disable-telemetry"
 open-vsx = true
-enable-auto-update = false     # Rely only on code-extensions
 
 [extensions."ms-python.python"]
 ignore = true                  # Ignore during update checks
@@ -251,9 +248,13 @@ Settings are resolved in one order everywhere: a flag passed on the command line
 
 Define `[installations.<name>]` tables in `config.toml` to manage several VS Code installations (for example VS Code and a fork) in a single run such as `code-extensions update -y`:
 
-* **Supported per-installation keys**: `code-binary` (defaults to `<name>`), `open-vsx`, `service-url`, `open-vsx-token`, `min-release-age`, `include-prerelease`, `no-code-version-check`, `enable-auto-update`, and `extensions-dir`. Any unset key inherits the top-level global setting.
+* **Supported per-installation keys**: `code-binary` (defaults to `<name>`), `open-vsx`, `service-url`, `open-vsx-token`, `min-release-age`, `include-prerelease`, `no-code-version-check`, and `extensions-dir`. Any unset key inherits the top-level global setting.
 * **Targeting**: Without `-i`/`--installation` (or `-b`/`--code-binary`), commands run across every configured `[installations.<name>]` entry in order. Pass `-i name` (repeatable, or `-i name1,name2`) to run on a subset, or `-b <path>` to target a single binary directly.
-* **Post-update auto-update (`enable-auto-update`)**: Installing or updating via `.vsix` causes VS Code to mark extensions with `"pinned": true` in `<extensions-dir>/extensions.json`, which disables built-in auto-update. When `enable-auto-update = true` for an installation, `code-extensions` resets `"pinned": false` for successfully updated or unpinned-installed extensions (skipping explicitly version-pinned `install id@version`). The extensions directory is auto-detected from `extensions-dir`, `--extensions-dir`, `product.json`, or the binary name.
+### Auto-update state
+
+Installing or updating via `.vsix` makes VS Code mark the extension `"pinned": true` in `<extensions-dir>/extensions.json`, which turns its built-in auto-update off. `code-extensions` reads each extension's state before installing and, for the ones that had auto-update on, resets `"pinned": false` once the install succeeds. Extensions that had it off stay off, a first install keeps VS Code's default (off), and `install id@version` is a deliberate version pin, so it stays off too.
+
+The extensions directory is auto-detected from `extensions-dir`, `--extensions-dir` in `code-binary`, `product.json`, or the binary name; set `extensions-dir` globally or per installation when detection fails.
 
 ---
 

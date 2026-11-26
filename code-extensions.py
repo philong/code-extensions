@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
 from typing import IO, NamedTuple, NotRequired, TextIO, TypedDict
 
@@ -1078,15 +1078,9 @@ GLOBAL_CONFIG_SCHEMA = [
     ),
     ("yes", bool, "Non-interactive mode by default (true/false)", "false"),
     (
-        "enable_auto_update",
-        bool,
-        "Re-enable VS Code auto-update (unpin in extensions.json) after update/install (true/false)",
-        "false",
-    ),
-    (
         "extensions_dir",
         str,
-        "Explicit VS Code extensions directory containing extensions.json",
+        "VS Code extensions directory whose extensions.json records auto-update state",
         "auto-detected",
     ),
 ]
@@ -1143,14 +1137,9 @@ INSTALLATION_CONFIG_SCHEMA = [
         "Disable engine version check for this installation (true/false)",
     ),
     (
-        "enable_auto_update",
-        bool,
-        "Re-enable auto-update (unpin in extensions.json) after update/install (true/false)",
-    ),
-    (
         "extensions_dir",
         str,
-        "Explicit extensions directory containing extensions.json",
+        "Extensions directory whose extensions.json records auto-update state",
     ),
 ]
 
@@ -2550,9 +2539,6 @@ class ExecutionContext:
                 getattr(args, "yes", None) if args else None, config, "yes", False
             )
         )
-        self.enable_auto_update: bool = bool(
-            resolve_option(None, config, "enable_auto_update", False)
-        )
         raw_ext_dir = resolve_option(None, config, "extensions_dir", None)
         self.extensions_dir: str | None = (
             os.path.expanduser(str(raw_ext_dir).strip())
@@ -3373,34 +3359,20 @@ def resolve_extensions_dir(
     return None
 
 
-def reenable_auto_update(
-    code_binary: Sequence[str],
-    ext_ids: Sequence[str],
-    configured_extensions_dir: str | None = None,
-) -> int:
-    """Clear metadata.pinned in extensions.json for updated/installed extensions.
+def _read_extensions_json(
+    code_binary: Sequence[str], configured_extensions_dir: str | None
+) -> tuple[str, list[object]] | None:
+    """Load extensions.json, or None when it cannot be located or parsed.
 
-    VS Code marks extensions installed from a .vsix file as pinned=true, which
-    suppresses its built-in auto-update. Setting pinned=false matches VS Code's
-    own "Enable Auto Update" action. Returns the number of unpinned entries.
+    A missing directory or file is silent: there is then no auto-update state
+    to preserve. A file that exists but cannot be read is worth a warning.
     """
-    if not ext_ids:
-        return 0
     ext_dir = resolve_extensions_dir(code_binary, configured_extensions_dir)
     if not ext_dir:
-        print(
-            f"{Colors.YELLOW}Warning: Could not determine extensions directory for auto-update re-enabling; set 'extensions_dir' in config.toml.{Colors.ENDC}",
-            file=sys.stderr,
-        )
-        return 0
+        return None
     ext_json_path = os.path.join(ext_dir, "extensions.json")
     if not os.path.isfile(ext_json_path):
-        print(
-            f"{Colors.YELLOW}Warning: '{ext_json_path}' not found; could not re-enable auto-update. Set 'extensions_dir' in config.toml if needed.{Colors.ENDC}",
-            file=sys.stderr,
-        )
-        return 0
-
+        return None
     try:
         with open(ext_json_path, encoding="utf-8") as f:
             entries = json.load(f)
@@ -3409,17 +3381,21 @@ def reenable_auto_update(
             f"{Colors.YELLOW}Warning: Failed to read '{ext_json_path}': {e}{Colors.ENDC}",
             file=sys.stderr,
         )
-        return 0
-
+        return None
     if not isinstance(entries, list):
         print(
-            f"{Colors.YELLOW}Warning: Unexpected format in '{ext_json_path}'; could not re-enable auto-update.{Colors.ENDC}",
+            f"{Colors.YELLOW}Warning: Unexpected format in '{ext_json_path}'; auto-update state is not preserved.{Colors.ENDC}",
             file=sys.stderr,
         )
-        return 0
+        return None
+    return ext_json_path, entries
 
+
+def _matching_metadata(
+    entries: Sequence[object], ext_ids: Iterable[str]
+) -> Iterator[tuple[str, dict[str, object] | None]]:
+    """Yield (id, metadata) for each extensions.json entry among ext_ids."""
     target_ids = {eid.strip().lower() for eid in ext_ids if eid.strip()}
-    unpinned = 0
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -3427,10 +3403,56 @@ def reenable_auto_update(
         if not isinstance(ident, dict):
             continue
         ext_id = str(ident.get("id") or "").strip().lower()
-        if ext_id not in target_ids:
-            continue
-        metadata = entry.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("pinned") is True:
+        if ext_id in target_ids:
+            metadata = entry.get("metadata")
+            yield ext_id, metadata if isinstance(metadata, dict) else None
+
+
+def auto_updating_extensions(
+    code_binary: Sequence[str],
+    ext_ids: Sequence[str],
+    configured_extensions_dir: str | None = None,
+) -> set[str]:
+    """Return the lowercased ids among ext_ids installed with auto-update on.
+
+    VS Code records a disabled auto-update as metadata.pinned=true in
+    extensions.json; any other value means the extension auto-updates.
+    """
+    if not ext_ids:
+        return set()
+    loaded = _read_extensions_json(code_binary, configured_extensions_dir)
+    if loaded is None:
+        return set()
+    return {
+        ext_id
+        for ext_id, metadata in _matching_metadata(loaded[1], ext_ids)
+        if not (metadata and metadata.get("pinned") is True)
+    }
+
+
+def restore_auto_update(
+    code_binary: Sequence[str],
+    ext_ids: Iterable[str],
+    configured_extensions_dir: str | None = None,
+) -> int:
+    """Clear metadata.pinned in extensions.json for the given extensions.
+
+    Installing a .vsix makes VS Code pin the extension, turning its built-in
+    auto-update off. For extensions that auto-updated before the install,
+    setting pinned=false undoes that, matching VS Code's own "Enable Auto
+    Update" action. Returns the number of unpinned entries.
+    """
+    ext_ids = list(ext_ids)
+    if not ext_ids:
+        return 0
+    loaded = _read_extensions_json(code_binary, configured_extensions_dir)
+    if loaded is None:
+        return 0
+    ext_json_path, entries = loaded
+
+    unpinned = 0
+    for _, metadata in _matching_metadata(entries, ext_ids):
+        if metadata and metadata.get("pinned") is True:
             metadata["pinned"] = False
             unpinned += 1
 
@@ -3457,7 +3479,7 @@ def reenable_auto_update(
                 with contextlib.suppress(OSError):
                     os.remove(tmp_path)
         console_print(
-            f"  {Colors.GREEN}✓{Colors.ENDC} Re-enabled auto-update for {unpinned} extension(s)."
+            f"  {Colors.GREEN}✓{Colors.ENDC} Restored auto-update for {unpinned} extension(s)."
         )
 
     return unpinned
@@ -3860,6 +3882,7 @@ def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) 
 
     jobs: list[InstallJob] = []
     unpinned_candidate_ids: set[str] = set()
+    auto_updating: set[str] = set()
     try:
         for ext_id, req_ver in parsed_targets:
             if ext_id in unchecked:
@@ -4048,6 +4071,11 @@ def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) 
                 )
             )
 
+        # An explicit version is a deliberate pin, so only the other installs
+        # get their auto-update state back afterwards.
+        auto_updating = auto_updating_extensions(
+            ctx.code_binary, sorted(unpinned_candidate_ids), ctx.extensions_dir
+        )
         # Every prompt above is answered before the first download starts, so
         # the installer thread never prints over a question.
         failures += download_and_install(
@@ -4063,13 +4091,16 @@ def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) 
         discard_download_dir(download_dir_resolved, download_dir_is_temp)
 
     failed_set = set(failures)
-    to_reenable = [
-        job.display_id
-        for job in jobs
-        if job.display_id in unpinned_candidate_ids and job.display_id not in failed_set
-    ]
-    if ctx.enable_auto_update and to_reenable:
-        reenable_auto_update(ctx.code_binary, to_reenable, ctx.extensions_dir)
+    restore_auto_update(
+        ctx.code_binary,
+        [
+            job.display_id
+            for job in jobs
+            if job.display_id.lower() in auto_updating
+            and job.display_id not in failed_set
+        ],
+        ctx.extensions_dir,
+    )
 
     if failures:
         print(
@@ -4633,6 +4664,9 @@ def update_extensions(
                 )
             )
 
+        auto_updating = auto_updating_extensions(
+            ctx.code_binary, [job.display_id for job in jobs], ctx.extensions_dir
+        )
         failures = download_and_install(
             ctx.code_binary,
             jobs,
@@ -4646,9 +4680,16 @@ def update_extensions(
         discard_download_dir(download_dir_resolved, download_dir_is_temp)
 
     failed_set = set(failures)
-    succeeded_ids = [job.display_id for job in jobs if job.display_id not in failed_set]
-    if ctx.enable_auto_update and succeeded_ids:
-        reenable_auto_update(ctx.code_binary, succeeded_ids, ctx.extensions_dir)
+    restore_auto_update(
+        ctx.code_binary,
+        [
+            job.display_id
+            for job in jobs
+            if job.display_id.lower() in auto_updating
+            and job.display_id not in failed_set
+        ],
+        ctx.extensions_dir,
+    )
 
     if failures:
         print(
