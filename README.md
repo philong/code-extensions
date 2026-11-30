@@ -18,7 +18,7 @@ A Python script to install, update, list, search, and remove VS Code extensions 
 
 ## Installation
 
-Python 3.11 or newer is required. Make the script executable and run:
+Python 3.12 or newer is required. Make the script executable and run:
 
 ```bash
 chmod +x code-extensions.py

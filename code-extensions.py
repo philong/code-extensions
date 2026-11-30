@@ -21,6 +21,7 @@ import datetime
 import hashlib
 import http.client
 import importlib.util
+import itertools
 import json
 import os
 import platform
@@ -34,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -42,18 +44,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache, partial
-from typing import (
-    IO,
-    Generic,
-    NamedTuple,
-    NotRequired,
-    TextIO,
-    TypedDict,
-    TypeVar,
-    cast,
-)
-
-_T = TypeVar("_T")
+from typing import IO, NamedTuple, NotRequired, TextIO, TypedDict, cast, override
 
 TomlScalar = str | int | float | bool
 TomlValue = TomlScalar | list[str] | dict[str, object]
@@ -120,14 +111,6 @@ class SearchResultItem(TypedDict):
     eligible: str
     is_held_back: bool
 
-
-try:
-    import tomllib
-except ImportError:
-    sys.exit(
-        f"code-extensions requires Python 3.11 or newer; "
-        f"tomllib not available on current Python {platform.python_version()}."
-    )
 
 # select/termios/tty are POSIX-only. Probe for them here instead of importing:
 # the two places that need them import them at the point of use, so a platform
@@ -202,6 +185,7 @@ class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
     gallery redirects downloads to (*.vsassets.io, blob storage, GitHub, ...).
     """
 
+    @override
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -1295,7 +1279,7 @@ def resolve_min_release_age(
 def parse_toml_text(text: str) -> dict[str, object]:
     """Parse TOML text, raising a ValueError on invalid input.
 
-    tomllib ships with Python 3.11, so no fallback is needed. Kept as a
+    tomllib ships with every supported Python, so no fallback is needed. Kept as a
     single indirection so tests can substitute the parser.
     """
     return tomllib.loads(text)
@@ -2681,6 +2665,11 @@ class GalleryQueryError(Exception):
 
 
 _source_locks_guard = threading.Lock()
+# threading.RLock is a factory function, not a class, so `threading.RLock |
+# None` raises TypeError whenever a signature is evaluated. An alias is
+# evaluated lazily and supports `|`.
+type _RLockType = threading.RLock
+
 _source_locks: dict[str, threading.RLock] = {}
 
 
@@ -2972,11 +2961,9 @@ def query_marketplace_extensions(
         if not remaining_ids:
             return extension_map
 
-    batch_size = 50
     batch_failed: list[str] = []
 
-    for i in range(0, len(remaining_ids), batch_size):
-        batch = remaining_ids[i : i + batch_size]
+    for batch in itertools.batched(remaining_ids, 50):
         criteria = [{"filterType": 8, "value": "Microsoft.VisualStudio.Code"}]
         for ext_id in batch:
             criteria.append({"filterType": 7, "value": ext_id})
@@ -3478,15 +3465,12 @@ class _DownloadCoordinator:
                 os.remove(path)
 
 
-# Lock annotations below are quoted: threading.RLock is a factory function,
-# not a class, so `threading.RLock | None` would raise TypeError when the
-# signature is evaluated at import.
 def install_vsix(
     code_binary: Sequence[str],
     job: InstallJob,
     cleanup: bool,
     prefix: str = "",
-    ext_dir_lock: "threading.RLock | None" = None,
+    ext_dir_lock: _RLockType | None = None,
     cancel_event: threading.Event | None = None,
 ) -> bool:
     """Install a downloaded .vsix with the code CLI; True on success.
@@ -3538,7 +3522,7 @@ def download_and_install(
     show_progress: bool | None = None,
     coordinator: _DownloadCoordinator | None = None,
     cancel_event: threading.Event | None = None,
-    ext_dir_lock: "threading.RLock | None" = None,
+    ext_dir_lock: _RLockType | None = None,
 ) -> list[str]:
     """Download each job's .vsix and install it with the code CLI.
 
@@ -3919,7 +3903,7 @@ def restore_auto_update(
     ext_ids: Iterable[str],
     configured_extensions_dir: str | None = None,
     prefix: str = "",
-    ext_dir_lock: "threading.RLock | None" = None,
+    ext_dir_lock: _RLockType | None = None,
 ) -> int:
     """Clear metadata.pinned in extensions.json for the given extensions.
 
@@ -4271,7 +4255,7 @@ def print_installation_header(
     print(f"{Colors.BOLD}{Colors.BLUE}==> Installation: {label}{Colors.ENDC}")
 
 
-class _DaemonTasks(Generic[_T]):
+class _DaemonTasks[T]:
     """Callables started on daemon threads now, their results collected later.
 
     Daemon threads let a second Ctrl-C exit at once instead of blocking on
@@ -4279,12 +4263,12 @@ class _DaemonTasks(Generic[_T]):
     prefix of the thread that started it.
     """
 
-    def __init__(self, callables: Sequence[Callable[[], _T]]) -> None:
-        self._results: list[_T | None] = [None] * len(callables)
+    def __init__(self, callables: Sequence[Callable[[], T]]) -> None:
+        self._results: list[T | None] = [None] * len(callables)
         self._errors: list[BaseException | None] = [None] * len(callables)
         inherited_prefix: str = getattr(_thread_log_prefix, "prefix", "")
 
-        def _worker(idx: int, fn: Callable[[], _T]) -> None:
+        def _worker(idx: int, fn: Callable[[], T]) -> None:
             with _scoped_log_prefix(inherited_prefix):
                 try:
                     self._results[idx] = fn()
@@ -4300,7 +4284,7 @@ class _DaemonTasks(Generic[_T]):
         for th in self._threads:
             th.start()
 
-    def join(self, on_interrupt: Callable[[], None] | None = None) -> list[_T]:
+    def join(self, on_interrupt: Callable[[], None] | None = None) -> list[T]:
         """Wait for every callable; re-raise the first error, else the results.
 
         On Ctrl-C, on_interrupt runs (to tell the workers to stop) and the
@@ -4327,13 +4311,13 @@ class _DaemonTasks(Generic[_T]):
         for err in self._errors:
             if err is not None:
                 raise err
-        return cast(list[_T], self._results)
+        return cast(list[T], self._results)
 
 
-def _run_daemon_tasks(
-    callables: Sequence[Callable[[], _T]],
+def _run_daemon_tasks[T](
+    callables: Sequence[Callable[[], T]],
     on_interrupt: Callable[[], None] | None = None,
-) -> list[_T]:
+) -> list[T]:
     """Run callables concurrently and return their results in order.
 
     A single callable runs on the calling thread, so Ctrl-C reaches it
@@ -4407,18 +4391,18 @@ def _exit_if_failed(failed_targets: Sequence[str], labelled: bool) -> None:
     sys.exit(1)
 
 
-def _run_parallel_fetch(
+def _run_parallel_fetch[T](
     targets: Sequence[InstallationTarget],
-    fn: Callable[[InstallationTarget], _T],
+    fn: Callable[[InstallationTarget], T],
     session: _GallerySession | None = None,
-) -> list[_T]:
+) -> list[T]:
     """Run a Phase 1 discovery function across targets with clean Ctrl-C abort."""
     labelled = len(targets) > 1
-    callables: list[Callable[[], _T]] = []
+    callables: list[Callable[[], T]] = []
     for idx, target in enumerate(targets):
         prefix = _installation_prefix(_installation_label(target, idx), labelled)
 
-        def _task(t: InstallationTarget = target, p: str = prefix) -> _T:
+        def _task(t: InstallationTarget = target, p: str = prefix) -> T:
             with _scoped_log_prefix(p):
                 return fn(t)
 
