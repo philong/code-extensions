@@ -1610,8 +1610,9 @@ class FakeDownloadResponse:
         for key, value in (headers or {}).items():
             self.headers[key] = value
 
-    def read(self, size: int) -> bytes:
-        chunk = self._body[self._pos : self._pos + size]
+    def read(self, size: int = -1) -> bytes:
+        end = len(self._body) if size < 0 else self._pos + size
+        chunk = self._body[self._pos : end]
         self._pos += len(chunk)
         return chunk
 
@@ -5162,11 +5163,11 @@ class TestMultiInstallationCommands(unittest.TestCase):
             ):
                 ce.handle_update(args, cfg)
 
-            self.assertEqual(
+            self.assertCountEqual(
                 installed_calls,
                 [["/usr/bin/code"], ["/opt/antigravity-ide/bin/antigravity-ide"]],
             )
-            self.assertEqual(
+            self.assertCountEqual(
                 service_urls_seen,
                 [ce.DEFAULT_SERVICE_URL, ce.OPEN_VSX_SERVICE_URL],
             )
@@ -5227,7 +5228,7 @@ class TestMultiInstallationCommands(unittest.TestCase):
                 ce.handle_update(args, cfg)
 
             self.assertEqual(cm.exception.code, 1)
-            self.assertEqual(
+            self.assertCountEqual(
                 seen_binaries,
                 [["/usr/bin/code"], ["/opt/antigravity-ide/bin/antigravity-ide"]],
             )
@@ -5436,6 +5437,2018 @@ class TestMultiInstallationCommands(unittest.TestCase):
         plain_info = ce.ANSI_ESCAPE.sub("", i_out.getvalue())
         self.assertIn("code: Installed (v2.0.0)", plain_info)
         self.assertIn("antigravity-ide: Not installed", plain_info)
+
+
+class TestParallelizationAndSourceLocking(unittest.TestCase):
+    def test_same_source_post_and_download_do_not_overlap(self) -> None:
+        active = 0
+        max_active = 0
+        guard = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+
+        def fake_open(
+            req: urllib.request.Request, timeout: float | None = None
+        ) -> FakeDownloadResponse:
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+                is_first = not first_entered.is_set()
+                first_entered.set()
+            try:
+                if is_first:
+                    release_first.wait(0.2)
+                if req.get_method() == "POST":
+                    return FakeDownloadResponse(b'{"results": []}')
+                return FakeDownloadResponse(b"PK\x03\x04payload")
+            finally:
+                with guard:
+                    active -= 1
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "ext.vsix")
+            with (
+                patch.object(ce, "get_cache_dir", return_value=None),
+                patch.object(ce._url_opener, "open", side_effect=fake_open),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                t1 = threading.Thread(
+                    target=ce._post_extension_query,
+                    args=({"filters": []}, ce.DEFAULT_SERVICE_URL),
+                )
+                t2 = threading.Thread(
+                    target=ce.download_vsix,
+                    args=(
+                        "https://ms-python.gallerycdn.vsassets.io/file.vsix",
+                        filepath,
+                    ),
+                    kwargs={"show_progress": False},
+                )
+                t1.start()
+                self.assertTrue(first_entered.wait(5))
+                t2.start()
+                time.sleep(0.05)
+                release_first.set()
+                t1.join(5)
+                t2.join(5)
+
+        self.assertEqual(max_active, 1)
+
+    def test_different_sources_download_and_query_concurrently(self) -> None:
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_open(
+            req: urllib.request.Request, timeout: float | None = None
+        ) -> FakeDownloadResponse:
+            barrier.wait()
+            if req.get_method() == "POST":
+                return FakeDownloadResponse(b'{"results": []}')
+            return FakeDownloadResponse(b"PK\x03\x04payload")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "ext.vsix")
+            with (
+                patch.object(ce, "get_cache_dir", return_value=None),
+                patch.object(ce._url_opener, "open", side_effect=fake_open),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                t1 = threading.Thread(
+                    target=ce._post_extension_query,
+                    args=({"filters": []}, ce.DEFAULT_SERVICE_URL),
+                )
+                t2 = threading.Thread(
+                    target=ce.download_vsix,
+                    args=("https://open-vsx.org/api/pub/ext/file.vsix", filepath),
+                    kwargs={
+                        "service_url": ce.OPEN_VSX_SERVICE_URL,
+                        "show_progress": False,
+                    },
+                )
+                t1.start()
+                t2.start()
+                t1.join(5)
+                t2.join(5)
+
+        self.assertFalse(barrier.broken)
+
+    def test_multi_installation_different_sources_overlap_downloads_and_installs(
+        self,
+    ) -> None:
+        dl_barrier = threading.Barrier(2, timeout=5)
+        install_barrier = threading.Barrier(2, timeout=5)
+
+        def fake_download(url: str, filepath: str, **_kwargs: Any) -> None:
+            dl_barrier.wait()
+
+        def fake_install(cmd: Sequence[str], **_kwargs: Any) -> None:
+            install_barrier.wait()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            code_dir = os.path.join(tmp_dir, "code-ext")
+            ag_dir = os.path.join(tmp_dir, "ag-ext")
+            os.makedirs(code_dir)
+            os.makedirs(ag_dir)
+            cfg = {
+                "min_release_age": "0",
+                "extensions": {},
+                "installations": {
+                    "code": {
+                        "code_binary": "/usr/bin/code",
+                        "extensions_dir": code_dir,
+                    },
+                    "antigravity-ide": {
+                        "code_binary": "/opt/antigravity-ide/bin/antigravity-ide",
+                        "open_vsx": True,
+                        "extensions_dir": ag_dir,
+                    },
+                },
+            }
+            args = argparse.Namespace(
+                code_binary=None,
+                installation=None,
+                service_url=None,
+                open_vsx=None,
+                open_vsx_token=None,
+                extensions=[],
+                include_prerelease=None,
+                no_code_version_check=True,
+                dry_run=False,
+                download_dir=None,
+                yes=True,
+                min_release_age="0",
+            )
+            with (
+                patch.object(ce, "get_cache_dir", return_value=tmp_dir),
+                patch.object(
+                    ce,
+                    "get_installed_extensions",
+                    return_value={"ms-python.python": "2024.1.0"},
+                ),
+                patch.object(ce, "check_updates", return_value=[make_mock_update()]),
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd", side_effect=fake_install),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ce.handle_update(args, cfg)
+
+        self.assertFalse(dl_barrier.broken)
+        self.assertFalse(install_barrier.broken)
+
+    def test_multi_installation_same_source_deduplicates_download_and_overlaps_installs(
+        self,
+    ) -> None:
+        install_barrier = threading.Barrier(2, timeout=5)
+        download_calls = 0
+        dl_lock = threading.Lock()
+
+        def fake_download(url: str, filepath: str, **_kwargs: Any) -> None:
+            nonlocal download_calls
+            with dl_lock:
+                download_calls += 1
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            with zipfile.ZipFile(filepath, "w") as zf:
+                zf.writestr("extension/package.json", "{}")
+
+        def fake_install(cmd: Sequence[str], **_kwargs: Any) -> None:
+            install_barrier.wait()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            code_dir = os.path.join(tmp_dir, "code-ext")
+            insiders_dir = os.path.join(tmp_dir, "insiders-ext")
+            os.makedirs(code_dir)
+            os.makedirs(insiders_dir)
+            cfg = {
+                "min_release_age": "0",
+                "extensions": {},
+                "installations": {
+                    "code": {
+                        "code_binary": "/usr/bin/code",
+                        "extensions_dir": code_dir,
+                    },
+                    "code-insiders": {
+                        "code_binary": "/usr/bin/code-insiders",
+                        "extensions_dir": insiders_dir,
+                    },
+                },
+            }
+            gallery = {
+                "ms-python.python": make_mock_gallery_extension(
+                    "ms-python", "python", "2024.2.0"
+                )
+            }
+            args = argparse.Namespace(
+                code_binary=None,
+                installation=None,
+                service_url=None,
+                open_vsx=None,
+                open_vsx_token=None,
+                extensions=["ms-python.python"],
+                file=None,
+                include_prerelease=None,
+                no_code_version_check=True,
+                download_dir=None,
+                yes=True,
+                min_release_age="0",
+                force=False,
+            )
+            with (
+                patch.object(ce, "get_cache_dir", return_value=tmp_dir),
+                patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+                patch.object(ce, "get_installed_extensions", return_value={}),
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd", side_effect=fake_install),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ce.handle_install(args, cfg)
+
+        self.assertEqual(download_calls, 1)
+        self.assertFalse(install_barrier.broken)
+
+    def test_gallery_session_deduplicates_queries_across_installations_on_same_source(
+        self,
+    ) -> None:
+        queried_batches: list[list[str]] = []
+
+        def fake_post(
+            payload: Mapping[str, Any], service_url: str, token: str | None = None
+        ) -> dict[str, Any]:
+            criteria = payload["filters"][0]["criteria"]
+            ids = [c["value"] for c in criteria if c["filterType"] == 7]
+            queried_batches.append(ids)
+            exts = []
+            for eid in ids:
+                pub, name = eid.split(".", 1)
+                exts.append(make_mock_gallery_extension(pub, name, "2.0.0"))
+            return {"results": [{"extensions": exts}]}
+
+        with (
+            patch.object(ce, "cleanup_stale_cache"),
+            patch.object(ce, "_post_extension_query", side_effect=fake_post),
+            ce._gallery_session(),
+        ):
+            r1 = ce.query_marketplace_extensions(["pub.a", "pub.b"])
+            r2 = ce.query_marketplace_extensions(["pub.b", "pub.c"])
+
+        self.assertEqual(set(r1.keys()), {"pub.a", "pub.b"})
+        self.assertEqual(set(r2.keys()), {"pub.b", "pub.c"})
+        self.assertEqual(queried_batches, [["pub.a", "pub.b"], ["pub.c"]])
+
+    def test_failed_cached_vsix_eviction_respects_other_installations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            shared_ok = os.path.join(tmp_dir, "shared.vsix")
+            all_bad = os.path.join(tmp_dir, "bad.vsix")
+            for p in (shared_ok, all_bad):
+                with open(p, "wb") as f:
+                    f.write(b"data")
+
+            coord = ce._DownloadCoordinator()
+            coord.record_cached_install_result(shared_ok, False)
+            coord.record_cached_install_result(shared_ok, True)
+            coord.record_cached_install_result(all_bad, False)
+            coord.cleanup_failed_cache_entries()
+
+            self.assertTrue(os.path.exists(shared_ok))
+            self.assertFalse(os.path.exists(all_bad))
+
+    def test_preflight_overlaps_gallery_query_and_local_cli(self) -> None:
+        # 1. handle_install: query_marketplace_extensions || get_installed_extensions
+        install_barrier = threading.Barrier(2, timeout=5)
+
+        def fake_query_install(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            install_barrier.wait()
+            return {
+                "ms-python.python": make_mock_gallery_extension(
+                    "ms-python", "python", "2024.2.0"
+                )
+            }
+
+        def fake_installed_install(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+            install_barrier.wait()
+            return {"ms-python.python": "2024.2.0"}
+
+        install_args = argparse.Namespace(
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+            force=False,
+        )
+        with (
+            patch.object(
+                ce, "query_marketplace_extensions", side_effect=fake_query_install
+            ),
+            patch.object(
+                ce, "get_installed_extensions", side_effect=fake_installed_install
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ce.handle_install(install_args, {})
+        self.assertFalse(install_barrier.broken)
+
+        # 2. handle_info: query_marketplace_extensions || query_installed_extensions
+        info_barrier = threading.Barrier(2, timeout=5)
+
+        def fake_query_info(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            info_barrier.wait()
+            return {
+                "ms-python.python": make_mock_gallery_extension(
+                    "ms-python", "python", "2024.2.0"
+                )
+            }
+
+        def fake_installed_info(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[dict[str, str], None]:
+            info_barrier.wait()
+            return {"ms-python.python": "2024.2.0"}, None
+
+        info_args = argparse.Namespace(
+            extension="ms-python.python",
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+            include_prerelease=False,
+            no_code_version_check=True,
+            min_release_age="0",
+        )
+        with (
+            patch.object(
+                ce, "query_marketplace_extensions", side_effect=fake_query_info
+            ),
+            patch.object(
+                ce, "query_installed_extensions", side_effect=fake_installed_info
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ce.handle_info(info_args, {})
+        self.assertFalse(info_barrier.broken)
+
+        # 3. non-quiet handle_search: query_marketplace_search || get_installed_extensions
+        search_barrier = threading.Barrier(2, timeout=5)
+
+        def fake_search(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            search_barrier.wait()
+            return [
+                {
+                    "id": "ms-python.python",
+                    "displayName": "Python",
+                    "eligible": "2024.2.0",
+                    "description": "Python",
+                    "is_held_back": False,
+                }
+            ]
+
+        def fake_installed_search(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+            search_barrier.wait()
+            return {"ms-python.python": "2024.2.0"}
+
+        search_args = argparse.Namespace(
+            code_binary="code",
+            installation=None,
+            query="python",
+            max_results=10,
+            quiet=False,
+            include_prerelease=False,
+            no_code_version_check=True,
+            min_release_age="0",
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+        )
+        with (
+            patch.object(ce, "query_marketplace_search", side_effect=fake_search),
+            patch.object(
+                ce, "get_installed_extensions", side_effect=fake_installed_search
+            ),
+            patch("sys.stdin.isatty", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ce.handle_search(search_args, {})
+        self.assertFalse(search_barrier.broken)
+
+    def test_handle_list_and_remove_multi_installation_parallel_and_ordered(
+        self,
+    ) -> None:
+        list_barrier = threading.Barrier(2, timeout=5)
+        remove_barrier = threading.Barrier(2, timeout=5)
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+
+        def fake_installed(
+            code_binary: str | Sequence[str] = "code",
+            ignore_errors: bool = False,
+        ) -> dict[str, str]:
+            list_barrier.wait()
+            if ce.parse_code_binary(code_binary) == ["/usr/bin/code"]:
+                return {"pub.shared": "1.0.0", "pub.code": "1.0.0"}
+            return {"pub.shared": "1.0.0", "pub.codium": "2.0.0"}
+
+        list_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            query=None,
+            outdated=False,
+            quiet=False,
+            include_prerelease=None,
+            no_code_version_check=None,
+            min_release_age=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+        )
+        with (
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            ce.handle_list(list_args, cfg)
+        text = out.getvalue()
+        self.assertFalse(list_barrier.broken)
+        self.assertLess(
+            text.index("==> Installation: code"),
+            text.index("==> Installation: codium"),
+        )
+
+        def fake_uninstall(cmd: Sequence[str], **_kwargs: Any) -> None:
+            remove_barrier.wait()
+
+        remove_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=["pub.shared"],
+            yes=True,
+        )
+        with (
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                return_value={"pub.shared": "1.0.0"},
+            ),
+            patch.object(ce, "run_code_cmd", side_effect=fake_uninstall),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ce.handle_remove(remove_args, cfg)
+        self.assertFalse(remove_barrier.broken)
+
+    def test_install_bad_config_on_one_installation_does_not_abort_others(self) -> None:
+        cfg = {
+            "installations": {
+                "broken": {
+                    "code_binary": "/usr/bin/broken",
+                    "min_release_age": "not-a-duration",
+                },
+                "good": {
+                    "code_binary": "/usr/bin/good",
+                    "min_release_age": "0",
+                },
+            }
+        }
+        gallery = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python", "python", "2024.2.0"
+            )
+        }
+        args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age=None,
+            force=False,
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            patch.object(ce, "download_vsix"),
+            patch.object(ce, "run_code_cmd") as mock_run,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce.handle_install(args, cfg)
+
+        self.assertEqual(cm.exception.code, 1)
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.args[0][0], "/usr/bin/good")
+        self.assertIn("broken", err.getvalue())
+
+    def test_download_vsix_checks_cancel_event_between_chunks_and_cleans_part(
+        self,
+    ) -> None:
+        cancel_event = threading.Event()
+        chunks = [b"PK\x03\x04chunk1", b"chunk2"]
+        reads = 0
+
+        class ChunkedResponse(FakeDownloadResponse):
+            def read(self, size: int = -1) -> bytes:
+                nonlocal reads
+                if reads >= len(chunks):
+                    return b""
+                data = chunks[reads]
+                reads += 1
+                if reads == 1:
+                    cancel_event.set()
+                return data
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "ext.vsix")
+            with (
+                patch.object(ce._url_opener, "open", return_value=ChunkedResponse(b"")),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(ce._DownloadCancelled),
+            ):
+                ce.download_vsix(
+                    "https://open-vsx.org/api/pub/ext/file.vsix",
+                    filepath,
+                    show_progress=False,
+                    cancel_event=cancel_event,
+                )
+            self.assertEqual(reads, 1)
+            self.assertEqual(os.listdir(tmp_dir), [])
+
+    def test_second_ctrl_c_in_run_install_plans_is_not_swallowed(self) -> None:
+        release = threading.Event()
+        started = threading.Event()
+        worker_is_daemon = False
+
+        def slow_download_and_install(*_args: Any, **_kwargs: Any) -> list[str]:
+            nonlocal worker_is_daemon
+            worker_is_daemon = threading.current_thread().daemon
+            started.set()
+            release.wait(5)
+            return []
+
+        real_join = threading.Thread.join
+        calls = 0
+
+        def interrupting_join(
+            thread: threading.Thread, timeout: float | None = None
+        ) -> None:
+            nonlocal calls
+            if thread.name.startswith("ce-worker-"):
+                calls += 1
+                if calls in (1, 2):
+                    started.wait(5)
+                    raise KeyboardInterrupt
+            real_join(thread, timeout)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = ce.ExecutionContext(
+                argparse.Namespace(code_binary="code", no_code_version_check=True), {}
+            )
+            # Two plans: a single one runs on the calling thread, where Ctrl-C
+            # needs no forwarding.
+            plans = [
+                ce._ExecutionPlan(
+                    label=label,
+                    ctx=ctx,
+                    target=ce.DownloadTarget(tmp_dir, False, is_cache=True),
+                    jobs=[
+                        ce.InstallJob(
+                            display_id="pub.a",
+                            version="1.0.0",
+                            platform="universal",
+                            url="https://example.com/a.vsix",
+                            filepath=os.path.join(tmp_dir, f"{label}-a.vsix"),
+                        )
+                    ],
+                    auto_updating=set(),
+                    pre_failures=[],
+                    unchecked=[],
+                    error_verb="install",
+                )
+                for label in ("code", "codium")
+            ]
+            try:
+                with (
+                    patch.object(
+                        ce,
+                        "download_and_install",
+                        side_effect=slow_download_and_install,
+                    ),
+                    patch.object(
+                        threading.Thread,
+                        "join",
+                        autospec=True,
+                        side_effect=interrupting_join,
+                    ),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    ce._run_install_plans(plans, labelled=True)
+            finally:
+                release.set()
+
+        self.assertEqual(calls, 2)
+        self.assertTrue(worker_is_daemon)
+
+    def test_installations_sharing_a_download_dir_download_a_package_once(
+        self,
+    ) -> None:
+        # Without the cache (an explicit --download-dir), only the coordinator
+        # knows the package another installation just fetched is complete.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            job = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://marketplace.visualstudio.com/a.vsix",
+                filepath=os.path.join(tmp_dir, "pub.a-1.0.0.vsix"),
+            )
+            coord = ce._DownloadCoordinator()
+            downloads = 0
+
+            def fake_download(url: str, fp: str, **_kwargs: Any) -> None:
+                nonlocal downloads
+                downloads += 1
+                with open(fp, "wb") as f:
+                    f.write(b"PK\x03\x04payload")
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                for _ in range(2):
+                    failures = ce.download_and_install(
+                        "code",
+                        [job],
+                        service_url=ce.DEFAULT_SERVICE_URL,
+                        coordinator=coord,
+                    )
+                    self.assertEqual(failures, [])
+
+        self.assertEqual(downloads, 1)
+
+    def test_concurrent_identical_queries_reach_the_gallery_once(self) -> None:
+        opens = 0
+        first_open = threading.Event()
+        release = threading.Event()
+
+        def fake_open(
+            req: urllib.request.Request, timeout: float | None = None
+        ) -> FakeDownloadResponse:
+            nonlocal opens
+            opens += 1
+            first_open.set()
+            release.wait(5)
+            return FakeDownloadResponse(b'{"results": []}')
+
+        payload = {"filters": [{"criteria": [{"filterType": 7, "value": "pub.a"}]}]}
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(ce, "get_cache_dir", return_value=cache_dir),
+            patch.object(ce._url_opener, "open", side_effect=fake_open),
+        ):
+            threads = [
+                threading.Thread(
+                    target=ce._post_extension_query,
+                    args=(payload, ce.DEFAULT_SERVICE_URL),
+                )
+                for _ in range(2)
+            ]
+            threads[0].start()
+            self.assertTrue(first_open.wait(5))
+            # The second query found no cache entry and now waits on the
+            # gallery's lock; once it has it, the first one's entry is there.
+            threads[1].start()
+            time.sleep(0.05)
+            release.set()
+            for th in threads:
+                th.join(5)
+
+        self.assertEqual(opens, 1)
+
+    def test_child_killed_by_ctrl_c_aborts_every_installation(self) -> None:
+        # The child died of SIGINT but the main thread never saw one (e.g. the
+        # signal went to `code` alone): queued jobs are dropped, so the run
+        # must not end as if it had merely had one failure.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctx = ce.ExecutionContext(
+                argparse.Namespace(code_binary="code", no_code_version_check=True), {}
+            )
+            plans = [
+                ce._ExecutionPlan(
+                    label=label,
+                    ctx=ctx,
+                    target=ce.DownloadTarget(tmp_dir, False),
+                    jobs=[
+                        ce.InstallJob(
+                            display_id=f"pub.{label}",
+                            version="1.0.0",
+                            platform="universal",
+                            url=f"https://example.com/{label}.vsix",
+                            filepath=os.path.join(tmp_dir, f"{label}.vsix"),
+                        )
+                    ],
+                    auto_updating=set(),
+                    pre_failures=[],
+                    unchecked=[],
+                    error_verb="install",
+                )
+                for label in ("code", "codium")
+            ]
+            interrupted = subprocess.CalledProcessError(130, ["code"], stderr="")
+            with (
+                patch.object(ce, "download_vsix"),
+                patch.object(ce, "run_code_cmd", side_effect=interrupted),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                ce._run_install_plans(plans, labelled=True)
+
+    def test_single_installation_output_has_no_installation_labels(self) -> None:
+        args = argparse.Namespace(
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+            force=False,
+        )
+        gallery = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python", "python", "2024.2.0"
+            )
+        }
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            patch.object(ce, "download_vsix", side_effect=OSError("reset")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce.handle_install(args, {})
+
+        self.assertEqual(cm.exception.code, 1)
+        text = ce.ANSI_ESCAPE.sub("", out.getvalue() + err.getvalue())
+        self.assertIn("1 of the requested extension(s) failed to install.", text)
+        self.assertIsNone(re.search(r"^\[[^\]=]+\] ", text, re.MULTILINE))
+        self.assertNotIn("Failed for installation(s)", text)
+
+    def test_gallery_session_cancel_interrupts_retry_backoff(self) -> None:
+        headers = http.client.HTTPMessage()
+        headers["Retry-After"] = "60"
+        http_429 = urllib.error.HTTPError(
+            ce.DEFAULT_SERVICE_URL, 429, "Too Many Requests", headers, None
+        )
+
+        with (
+            patch.object(ce, "get_cache_dir", return_value=None),
+            patch.object(ce._url_opener, "open", side_effect=http_429),
+            contextlib.redirect_stderr(io.StringIO()),
+            ce._gallery_session() as session,
+        ):
+            timer = threading.Timer(0.05, session.cancel)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                res = ce._post_extension_query({"filters": []}, ce.DEFAULT_SERVICE_URL)
+            finally:
+                timer.cancel()
+            elapsed = time.monotonic() - t0
+
+        self.assertIsNone(res)
+        self.assertLess(elapsed, 2.0)
+
+    def test_download_failure_with_bad_token_does_not_poison_valid_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "pub.a-1.0.0.vsix")
+            job = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://open-vsx.org/api/pub/a/1.0.0/file.vsix",
+                filepath=filepath,
+            )
+            coord = ce._DownloadCoordinator()
+            download_calls: list[str | None] = []
+
+            def fake_download(
+                url: str, fp: str, token: str | None = None, **_kwargs: Any
+            ) -> None:
+                download_calls.append(token)
+                if token == "bad":
+                    raise urllib.error.HTTPError(
+                        url, 401, "Unauthorized", http.client.HTTPMessage(), None
+                    )
+                with zipfile.ZipFile(fp, "w") as zf:
+                    zf.writestr("extension/package.json", "{}")
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd") as mock_run,
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                fail_a = ce.download_and_install(
+                    "code",
+                    [job],
+                    token="bad",
+                    service_url=ce.OPEN_VSX_SERVICE_URL,
+                    coordinator=coord,
+                )
+                # Same bad token reuses the cached permanent 401 failure.
+                fail_a2 = ce.download_and_install(
+                    "code-insiders",
+                    [job],
+                    token="bad",
+                    service_url=ce.OPEN_VSX_SERVICE_URL,
+                    coordinator=coord,
+                )
+                # Valid token is not poisoned by the bad token's 401.
+                fail_b = ce.download_and_install(
+                    "codium",
+                    [job],
+                    token="good",
+                    service_url=ce.OPEN_VSX_SERVICE_URL,
+                    coordinator=coord,
+                )
+
+        self.assertEqual(fail_a, ["pub.a"])
+        self.assertEqual(fail_a2, ["pub.a"])
+        self.assertEqual(fail_b, [])
+        self.assertEqual(download_calls, ["bad", "good"])
+        mock_run.assert_called_once()
+
+    def test_shared_download_dir_across_different_galleries_does_not_mix_builds(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            shared_path = os.path.join(tmp_dir, "pub.a-1.0.0.vsix")
+            job_ms = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://marketplace.visualstudio.com/a.vsix",
+                filepath=shared_path,
+            )
+            job_ovsx = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://open-vsx.org/a.vsix",
+                filepath=shared_path,
+            )
+            coord = ce._DownloadCoordinator()
+            downloaded_urls: list[str] = []
+            installed_contents: dict[str, bytes] = {}
+            ms_install_started = threading.Event()
+            release_ms_install = threading.Event()
+
+            def fake_download(url: str, fp: str, **_kwargs: Any) -> None:
+                downloaded_urls.append(url)
+                with open(fp, "wb") as f:
+                    f.write(b"ms" if "visualstudio" in url else b"ovsx")
+
+            def fake_install(cmd: Sequence[str], **_kwargs: Any) -> None:
+                binary = cmd[0]
+                if binary.endswith("code"):
+                    ms_install_started.set()
+                    release_ms_install.wait(5)
+                with open(cmd[-1], "rb") as f:
+                    installed_contents[binary] = f.read()
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd", side_effect=fake_install),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                t1 = threading.Thread(
+                    target=ce.download_and_install,
+                    args=("code", [job_ms]),
+                    kwargs={
+                        "service_url": ce.DEFAULT_SERVICE_URL,
+                        "coordinator": coord,
+                    },
+                )
+                t2 = threading.Thread(
+                    target=ce.download_and_install,
+                    args=("codium", [job_ovsx]),
+                    kwargs={
+                        "service_url": ce.OPEN_VSX_SERVICE_URL,
+                        "coordinator": coord,
+                    },
+                )
+                t1.start()
+                self.assertTrue(ms_install_started.wait(5))
+                t2.start()
+                time.sleep(0.05)
+                release_ms_install.set()
+                t1.join(5)
+                t2.join(5)
+
+        self.assertEqual(len(downloaded_urls), 2)
+        self.assertEqual(
+            installed_contents[ce.parse_code_binary("code")[0]],
+            b"ms",
+        )
+        self.assertEqual(
+            installed_contents[ce.parse_code_binary("codium")[0]],
+            b"ovsx",
+        )
+
+    def test_unexpected_download_exception_does_not_mark_file_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "pub.a-1.0.0.vsix")
+            job = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://example.com/a.vsix",
+                filepath=filepath,
+            )
+            coord = ce._DownloadCoordinator()
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=RuntimeError("boom")),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(RuntimeError, "boom"),
+            ):
+                ce.download_and_install(
+                    "code",
+                    [job],
+                    service_url=ce.DEFAULT_SERVICE_URL,
+                    coordinator=coord,
+                )
+
+            status, err_msg = coord.claim_download(
+                filepath,
+                reuse_existing=False,
+                service_url=ce.DEFAULT_SERVICE_URL,
+                url=job.url,
+            )
+            self.assertEqual(status, "download")
+            self.assertIsNone(err_msg)
+
+    def test_nits_planning_failure_summary_empty_list_query_and_update_notices(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+
+        # Nit 1: all extensions fail during planning -> still prints failed-to-install line.
+        install_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["missing.ext"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+            force=False,
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value={}),
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit),
+        ):
+            ce.handle_install(install_args, cfg)
+        self.assertIn(
+            "1 of the requested extension(s) failed to install.", err.getvalue()
+        )
+
+        # Nit 2: list <query> on empty installation prints "No extensions found installed."
+        list_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            query="python",
+            outdated=False,
+            quiet=False,
+            include_prerelease=None,
+            no_code_version_check=None,
+            min_release_age=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+        )
+        with (
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            ce.handle_list(list_args, cfg)
+        self.assertIn("No extensions found installed.", out.getvalue())
+        self.assertNotIn("Total: 0", out.getvalue())
+
+        # Nit 3: update target notices appear after ==> Installation: header.
+        update_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["python"],
+            include_prerelease=None,
+            no_code_version_check=True,
+            dry_run=False,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+        )
+        with (
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                return_value={"ms-python.python": "2024.1.0"},
+            ),
+            patch.object(ce, "check_updates", return_value=[]),
+            contextlib.redirect_stdout(io.StringIO()) as u_out,
+        ):
+            ce.handle_update(update_args, cfg)
+        u_text = u_out.getvalue()
+        self.assertLess(
+            u_text.index("==> Installation: code"),
+            u_text.index("Resolving to installed match 'ms-python.python'"),
+        )
+        self.assertIn("Checked updates (including pre-releases: False).", u_text)
+
+    def test_single_install_runs_gallery_query_on_main_thread_for_ctrl_c(self) -> None:
+        barrier = threading.Barrier(2, timeout=5)
+        query_on_main = False
+        installed_on_daemon = False
+
+        def fake_query(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            nonlocal query_on_main
+            query_on_main = threading.current_thread() is threading.main_thread()
+            barrier.wait()
+            return {
+                "ms-python.python": make_mock_gallery_extension(
+                    "ms-python", "python", "2024.2.0"
+                )
+            }
+
+        def fake_installed(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+            nonlocal installed_on_daemon
+            installed_on_daemon = threading.current_thread().daemon
+            barrier.wait()
+            return {"ms-python.python": "2024.2.0"}
+
+        args = argparse.Namespace(
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+            force=False,
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", side_effect=fake_query),
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ce.handle_install(args, {})
+
+        self.assertTrue(query_on_main)
+        self.assertTrue(installed_on_daemon)
+        self.assertFalse(barrier.broken)
+
+    def test_quitting_later_update_picker_still_executes_earlier_selection(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+        picker_calls = 0
+
+        def fake_picker(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[str, list[bool], int, int]:
+            nonlocal picker_calls
+            picker_calls += 1
+            if picker_calls == 1:
+                return "confirm", [True], 0, 0
+            return "quit", [True], 0, 0
+
+        args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=[],
+            include_prerelease=None,
+            no_code_version_check=True,
+            dry_run=False,
+            download_dir=None,
+            yes=False,
+            min_release_age="0",
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                return_value={"ms-python.python": "2024.1.0"},
+            ),
+            patch.object(ce, "check_updates", return_value=[make_mock_update()]),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "run_list_picker", side_effect=fake_picker),
+            patch.object(ce, "download_vsix"),
+            patch.object(ce, "run_code_cmd") as mock_run,
+        ):
+            ce.handle_update(args, cfg)
+
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.args[0][0], "/usr/bin/code")
+
+    def test_quitting_later_remove_picker_still_executes_earlier_selection(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+        picker_calls = 0
+
+        def fake_picker(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[str, list[bool], int, int]:
+            nonlocal picker_calls
+            picker_calls += 1
+            if picker_calls == 1:
+                return "confirm", [True], 0, 0
+            return "quit", [False], 0, 0
+
+        args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=[],
+            yes=True,
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(
+                ce, "get_installed_extensions", return_value={"pub.a": "1.0.0"}
+            ),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "run_list_picker", side_effect=fake_picker),
+            patch.object(ce, "run_code_cmd") as mock_run,
+        ):
+            ce.handle_remove(args, cfg)
+
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.args[0][0], "/usr/bin/code")
+
+    def test_ctrl_c_in_later_picker_aborts_without_running_earlier_selections(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+
+        # 1. handle_update: confirm code, Ctrl-C in codium -> neither updated.
+        update_keys = iter(["enter", "ctrl+c"])
+        update_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=[],
+            include_prerelease=None,
+            no_code_version_check=True,
+            dry_run=False,
+            download_dir=None,
+            yes=False,
+            min_release_age="0",
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                return_value={"ms-python.python": "2024.1.0"},
+            ),
+            patch.object(ce, "check_updates", return_value=[make_mock_update()]),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "get_key", side_effect=lambda: next(update_keys)),
+            patch.object(ce, "download_vsix") as mock_dl,
+            patch.object(ce, "run_code_cmd") as mock_run_u,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_update(update_args, cfg)
+        mock_dl.assert_not_called()
+        mock_run_u.assert_not_called()
+
+        # 2. handle_remove: select + confirm code, Ctrl-C in codium -> neither removed.
+        remove_keys = iter(["space", "enter", "ctrl+c"])
+        remove_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=[],
+            yes=True,
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(
+                ce, "get_installed_extensions", return_value={"pub.a": "1.0.0"}
+            ),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "get_key", side_effect=lambda: next(remove_keys)),
+            patch.object(ce, "run_code_cmd") as mock_run_r,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_remove(remove_args, cfg)
+        mock_run_r.assert_not_called()
+
+    def test_dead_installer_worker_releases_queued_coordinator_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path_a = os.path.join(tmp_dir, "pub.a-1.0.0.vsix")
+            path_b = os.path.join(tmp_dir, "pub.b-1.0.0.vsix")
+            jobs = [
+                ce.InstallJob(
+                    display_id="pub.a",
+                    version="1.0.0",
+                    platform="universal",
+                    url="https://marketplace.visualstudio.com/a.vsix",
+                    filepath=path_a,
+                ),
+                ce.InstallJob(
+                    display_id="pub.b",
+                    version="1.0.0",
+                    platform="universal",
+                    url="https://marketplace.visualstudio.com/b.vsix",
+                    filepath=path_b,
+                ),
+            ]
+            coord = ce._DownloadCoordinator()
+            b_queued = threading.Event()
+
+            def fake_download(url: str, fp: str, **_kwargs: Any) -> None:
+                if url.endswith("b.vsix"):
+                    b_queued.set()
+
+            def crashing_install(cmd: Sequence[str], **_kwargs: Any) -> None:
+                b_queued.wait(5)
+                raise RuntimeError("installer crashed")
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=fake_download),
+                patch.object(ce, "run_code_cmd", side_effect=crashing_install),
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaisesRegex(RuntimeError, "installer crashed"),
+            ):
+                ce.download_and_install(
+                    "code",
+                    jobs,
+                    service_url=ce.DEFAULT_SERVICE_URL,
+                    coordinator=coord,
+                )
+
+            # path_b was queued when the worker died; its claim must be released
+            # so a different gallery targeting path_b does not deadlock.
+            status, _ = coord.claim_download(
+                path_b,
+                reuse_existing=False,
+                service_url=ce.OPEN_VSX_SERVICE_URL,
+                url="https://open-vsx.org/b.vsix",
+            )
+            self.assertEqual(status, "download")
+
+    def test_parallel_fetch_prefixes_stderr_warnings_with_installation_label(
+        self,
+    ) -> None:
+        targets = [
+            ce.InstallationTarget("code", {}),
+            ce.InstallationTarget("codium", {}),
+        ]
+
+        def warn_worker(target: Any) -> None:
+            ce.console_print("something warned", file=sys.stderr)
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ce._run_parallel_fetch(targets, warn_worker)
+
+        plain = ce.ANSI_ESCAPE.sub("", err.getvalue())
+        self.assertIn("[code] something warned", plain)
+        self.assertIn("[codium] something warned", plain)
+
+    def test_extensions_dir_lock_resolves_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            real_dir = os.path.join(tmp_dir, "real-ext")
+            link_dir = os.path.join(tmp_dir, "link-ext")
+            os.makedirs(real_dir)
+            os.symlink(real_dir, link_dir)
+
+            lock1 = ce.get_extensions_dir_lock(["code"], real_dir)
+            lock2 = ce.get_extensions_dir_lock(["code"], link_dir)
+            self.assertIs(lock1, lock2)
+
+    def test_handle_info_not_found_exits_without_waiting_for_slow_code_subprocess(
+        self,
+    ) -> None:
+        release_cli = threading.Event()
+
+        def slow_installed(_binary: Sequence[str]) -> tuple[dict[str, str], None]:
+            release_cli.wait(5)
+            return {}, None
+
+        info_args = argparse.Namespace(
+            extension="missing.ext",
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+            include_prerelease=False,
+            no_code_version_check=True,
+            min_release_age="0",
+        )
+        t0 = time.monotonic()
+        try:
+            with (
+                patch.object(ce, "query_marketplace_extensions", return_value={}),
+                patch.object(
+                    ce, "query_installed_extensions", side_effect=slow_installed
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                ce.handle_info(info_args, {})
+            elapsed = time.monotonic() - t0
+        finally:
+            release_cli.set()
+
+        self.assertEqual(cm.exception.code, 1)
+        self.assertLess(elapsed, 1.0)
+
+    def test_handle_info_and_search_surface_probe_thread_errors(self) -> None:
+        gallery = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python", "python", "2024.2.0"
+            )
+        }
+        info_args = argparse.Namespace(
+            extension="ms-python.python",
+            code_binary="code",
+            installation=None,
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+            include_prerelease=False,
+            no_code_version_check=False,
+            min_release_age="0",
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_vscode_version", return_value="1.85.0"),
+            patch.object(
+                ce,
+                "query_installed_extensions",
+                side_effect=RuntimeError("installed probe boom"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "installed probe boom"),
+        ):
+            ce.handle_info(info_args, {})
+
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(
+                ce, "get_vscode_version", side_effect=RuntimeError("version probe boom")
+            ),
+            patch.object(ce, "query_installed_extensions", return_value=({}, None)),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "version probe boom"),
+        ):
+            ce.handle_info(info_args, {})
+
+        search_args = argparse.Namespace(
+            code_binary="code",
+            installation=None,
+            query="python",
+            max_results=5,
+            quiet=False,
+            include_prerelease=False,
+            no_code_version_check=True,
+            min_release_age="0",
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+        )
+        with (
+            patch.object(
+                ce,
+                "query_marketplace_search",
+                return_value=[
+                    {
+                        "id": "ms-python.python",
+                        "displayName": "Python",
+                        "eligible": "2024.2.0",
+                        "description": "Python",
+                        "is_held_back": False,
+                    }
+                ],
+            ),
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                side_effect=RuntimeError("search probe boom"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "search probe boom"),
+        ):
+            ce.handle_search(search_args, {})
+
+    def test_nested_daemon_tasks_inherit_log_prefix(self) -> None:
+        targets = [
+            ce.InstallationTarget("code", {}),
+            ce.InstallationTarget("codium", {}),
+        ]
+
+        def nested_worker(_target: Any) -> None:
+            ce._run_daemon_tasks(
+                [lambda: ce.console_print("nested warning", file=sys.stderr)]
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ce._run_parallel_fetch(targets, nested_worker)
+
+        plain = ce.ANSI_ESCAPE.sub("", err.getvalue())
+        self.assertIn("[code] nested warning", plain)
+        self.assertIn("[codium] nested warning", plain)
+
+    def test_prefetch_installed_error_takes_precedence_over_version_error(self) -> None:
+        ctx = ce.ExecutionContext(
+            argparse.Namespace(code_binary="code", no_code_version_check=False), {}
+        )
+        with (
+            patch.object(ce, "get_installed_extensions", side_effect=SystemExit(1)),
+            patch.object(
+                ce, "get_vscode_version", side_effect=RuntimeError("version boom")
+            ),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce._prefetch_installed_and_version(ctx)
+        self.assertEqual(cm.exception.code, 1)
+
+    def test_single_active_installation_in_multi_run_still_prefixes_output(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "stable": {"code_binary": "/usr/bin/code"},
+                "insiders": {"code_binary": "/usr/bin/code-insiders"},
+            }
+        }
+        gallery = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python", "python", "2024.2.0"
+            )
+        }
+
+        def fake_installed(
+            code_binary: str | Sequence[str] = "code", **_kwargs: Any
+        ) -> dict[str, str]:
+            if ce.parse_code_binary(code_binary) == ["/usr/bin/code-insiders"]:
+                return {"ms-python.python": "2024.2.0"}
+            return {}
+
+        install_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=True,
+            min_release_age="0",
+            force=False,
+        )
+        with (
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            patch.object(ce, "download_vsix"),
+            patch.object(ce, "run_code_cmd"),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            ce.handle_install(install_args, cfg)
+
+        plain_install = ce.ANSI_ESCAPE.sub("", out.getvalue())
+        self.assertIn("[stable] Downloading ms-python.python", plain_install)
+        self.assertIn("[stable]   ✓ Installed ms-python.python", plain_install)
+
+        remove_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=["ms-python.python"],
+            yes=True,
+        )
+        with (
+            patch.object(ce, "get_installed_extensions", side_effect=fake_installed),
+            patch.object(ce, "run_code_cmd"),
+            contextlib.redirect_stdout(io.StringIO()) as r_out,
+        ):
+            ce.handle_remove(remove_args, cfg)
+
+        plain_remove = ce.ANSI_ESCAPE.sub("", r_out.getvalue())
+        self.assertIn("[insiders] Removing ms-python.python", plain_remove)
+        self.assertIn("[insiders]   ✓ Removed successfully.", plain_remove)
+
+    def test_transient_download_error_does_not_block_sibling_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            filepath = os.path.join(tmp_dir, "pub.a-1.0.0.vsix")
+            job = ce.InstallJob(
+                display_id="pub.a",
+                version="1.0.0",
+                platform="universal",
+                url="https://example.com/a.vsix",
+                filepath=filepath,
+            )
+            coord = ce._DownloadCoordinator()
+            attempts = 0
+
+            def flaky_download(url: str, fp: str, **_kwargs: Any) -> None:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("connection reset")
+                with zipfile.ZipFile(fp, "w") as zf:
+                    zf.writestr("extension/package.json", "{}")
+
+            with (
+                patch.object(ce, "download_vsix", side_effect=flaky_download),
+                patch.object(ce, "run_code_cmd") as mock_run,
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                fail_a = ce.download_and_install(
+                    "code",
+                    [job],
+                    service_url=ce.DEFAULT_SERVICE_URL,
+                    coordinator=coord,
+                )
+                fail_b = ce.download_and_install(
+                    "code-insiders",
+                    [job],
+                    service_url=ce.DEFAULT_SERVICE_URL,
+                    coordinator=coord,
+                )
+
+        self.assertEqual(fail_a, ["pub.a"])
+        self.assertEqual(fail_b, [])
+        self.assertEqual(attempts, 2)
+        mock_run.assert_called_once()
+
+    def test_ctrl_c_at_later_confirmation_prompt_aborts_without_running_earlier_work(
+        self,
+    ) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium", "open_vsx": True},
+            }
+        }
+
+        # 1. handle_remove: confirm code ("y"), Ctrl-C at codium -> nothing removed.
+        remove_inputs = iter(["y", KeyboardInterrupt()])
+
+        def fake_input_remove(_prompt: str) -> str:
+            nxt = next(remove_inputs)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        remove_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=["pub.a"],
+            yes=False,
+        )
+        with (
+            patch.object(
+                ce, "get_installed_extensions", return_value={"pub.a": "1.0.0"}
+            ),
+            patch("builtins.input", side_effect=fake_input_remove),
+            patch.object(ce, "run_code_cmd") as mock_run_r,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_remove(remove_args, cfg)
+        mock_run_r.assert_not_called()
+
+        # 2. handle_install: confirm held-back for code ("y"), Ctrl-C at codium -> nothing installed.
+        fresh_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gallery = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python", "python", "2024.2.0", last_updated=fresh_ts
+            )
+        }
+        install_inputs = iter(["y", KeyboardInterrupt()])
+
+        def fake_input_install(_prompt: str) -> str:
+            nxt = next(install_inputs)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        install_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["ms-python.python"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=False,
+            min_release_age="24h",
+            force=False,
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=fake_input_install),
+            patch.object(ce, "download_vsix") as mock_dl,
+            patch.object(ce, "run_code_cmd") as mock_run_i,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_install(install_args, cfg)
+        mock_dl.assert_not_called()
+        mock_run_i.assert_not_called()
+
+    def test_run_code_cmd_does_not_retry_on_signal_exit(self) -> None:
+        for rc in (-2, 130):
+            with self.subTest(returncode=rc):
+                with (
+                    patch.object(
+                        ce.subprocess,
+                        "run",
+                        side_effect=subprocess.CalledProcessError(rc, ["code"]),
+                    ) as mock_run,
+                    patch.object(ce.time, "sleep") as mock_sleep,
+                    self.assertRaises(subprocess.CalledProcessError),
+                ):
+                    ce.run_code_cmd(["code", "--version"], retries=3, delay=1.0)
+                mock_run.assert_called_once()
+                mock_sleep.assert_not_called()
+
+    def test_run_code_cmd_does_not_retry_on_windows_ctrl_c_exit(self) -> None:
+        for rc in (0xC000013A, -1073741510):
+            with self.subTest(returncode=rc):
+                with (
+                    patch.object(
+                        ce.subprocess,
+                        "run",
+                        side_effect=subprocess.CalledProcessError(rc, ["code"]),
+                    ) as mock_run,
+                    patch.object(ce.time, "sleep") as mock_sleep,
+                    self.assertRaises(subprocess.CalledProcessError),
+                ):
+                    ce.run_code_cmd(["code", "--version"], retries=3, delay=1.0)
+                mock_run.assert_called_once()
+                mock_sleep.assert_not_called()
+
+    def test_run_code_cmd_retries_after_a_crash_signal(self) -> None:
+        # A segfault or OOM kill is a sporadic failure, not a user interrupt.
+        for rc in (-11, -9, -15):
+            with self.subTest(returncode=rc):
+                with (
+                    patch.object(
+                        ce.subprocess,
+                        "run",
+                        side_effect=[
+                            subprocess.CalledProcessError(rc, ["code"]),
+                            subprocess.CompletedProcess(["code"], 0, "1.0\n", ""),
+                        ],
+                    ) as mock_run,
+                    patch.object(ce.time, "sleep"),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    result = ce.run_code_cmd(["code", "--version"], retries=3)
+                self.assertEqual(result.stdout, "1.0\n")
+                self.assertEqual(mock_run.call_count, 2)
+
+    def test_transient_http_errors_are_not_permanent_download_errors(self) -> None:
+        def http_error(code: int) -> urllib.error.HTTPError:
+            err = urllib.error.HTTPError(
+                "https://example.test/x.vsix",
+                code,
+                "err",
+                email.message.Message(),
+                None,
+            )
+            self.addCleanup(err.close)
+            return err
+
+        for code in (408, 425, 429, 500, 502, 503):
+            with self.subTest(code=code):
+                self.assertFalse(ce._is_permanent_download_error(http_error(code)))
+        for code in (400, 401, 403, 404, 410):
+            with self.subTest(code=code):
+                self.assertTrue(ce._is_permanent_download_error(http_error(code)))
+        self.assertTrue(ce._is_permanent_download_error(ValueError("too large")))
+        self.assertFalse(ce._is_permanent_download_error(ConnectionResetError()))
+
+    def test_single_install_picker_ctrl_c_aborts_and_q_exits_zero(self) -> None:
+        pickers: list[tuple[str, Callable[[], object]]] = [
+            ("update", lambda: ce.select_updates([make_mock_update()])),
+            ("remove", lambda: ce.select_removals({"pub.a": "1.0.0"})),
+        ]
+        for name, pick in pickers:
+            with (
+                self.subTest(picker=name, key="ctrl+c"),
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(ce, "HAS_TTY", True),
+                patch("sys.stdin.isatty", return_value=True),
+                patch("sys.stdout.isatty", return_value=True),
+                patch.object(ce, "get_key", return_value="ctrl+c"),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                pick()
+            with self.subTest(picker=name, key="q"):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                    patch.object(ce, "HAS_TTY", True),
+                    patch("sys.stdin.isatty", return_value=True),
+                    patch("sys.stdout.isatty", return_value=True),
+                    patch.object(ce, "get_key", return_value="q"),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    pick()
+                self.assertEqual(cm.exception.code, 0)
+                self.assertIn("cancelled.", out.getvalue())
+
+    def test_single_install_ctrl_c_at_prompt_aborts_the_whole_run(self) -> None:
+        cfg: dict[str, object] = {}
+
+        remove_args = argparse.Namespace(
+            code_binary=None, installation=None, extensions=["pub.a"], yes=False
+        )
+        with (
+            patch.object(
+                ce, "get_installed_extensions", return_value={"pub.a": "1.0.0"}
+            ),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+            patch.object(ce, "run_code_cmd") as mock_run_r,
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_remove(remove_args, cfg)
+        mock_run_r.assert_not_called()
+
+        # Ctrl-C at the first held-back prompt must not go on to install the
+        # second extension.
+        fresh_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gallery = {
+            "pub.a": make_mock_gallery_extension(
+                "pub", "a", "1.0.0", last_updated=fresh_ts
+            ),
+            "pub.b": make_mock_gallery_extension("pub", "b", "1.0.0"),
+        }
+        install_args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            service_url=None,
+            open_vsx=None,
+            open_vsx_token=None,
+            extensions=["pub.a", "pub.b"],
+            file=None,
+            include_prerelease=None,
+            no_code_version_check=True,
+            download_dir=None,
+            yes=False,
+            min_release_age="24h",
+            force=False,
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(ce, "query_marketplace_extensions", return_value=gallery),
+            patch.object(ce, "get_installed_extensions", return_value={}),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+            patch.object(ce, "download_vsix") as mock_dl,
+            patch.object(ce, "run_code_cmd") as mock_run_i,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_install(install_args, cfg)
+        mock_dl.assert_not_called()
+        mock_run_i.assert_not_called()
+
+    def test_resolve_min_release_age_error_uses_thread_log_prefix(self) -> None:
+        with (
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            ce._scoped_log_prefix("[code] "),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            ce.resolve_min_release_age("not-a-duration", {})
+
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("[code] Error:", ce.ANSI_ESCAPE.sub("", err.getvalue()))
+
+
+class TestCtrlCStopsQueuedWork(unittest.TestCase):
+    """Worker threads never see KeyboardInterrupt, so queued work must check."""
+
+    jobs = staticmethod(TestDownloadAndInstallPipeline.jobs)
+
+    def test_installer_drops_queued_jobs_once_cancelled(self) -> None:
+        cancel = threading.Event()
+        installed: list[str] = []
+
+        def fake_install(_binary: object, job: Any, *_a: object, **_kw: object) -> bool:
+            installed.append(job.display_id)
+            cancel.set()  # as if Ctrl-C arrived during the first install
+            return False
+
+        with (
+            patch.object(ce, "download_vsix"),
+            patch.object(ce, "install_vsix", side_effect=fake_install),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            ce.download_and_install(
+                "code", self.jobs("a", "b", "c"), cancel_event=cancel
+            )
+        self.assertEqual(installed, ["pub.a"])
+
+    def test_install_vsix_sets_cancel_when_child_is_interrupted(self) -> None:
+        (job,) = self.jobs("a")
+        for rc, expect in ((-2, True), (130, True), (1, False)):
+            with self.subTest(returncode=rc):
+                cancel = threading.Event()
+                with (
+                    patch.object(
+                        ce,
+                        "run_code_cmd",
+                        side_effect=subprocess.CalledProcessError(rc, ["code"]),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    ok = ce.install_vsix(["code"], job, False, cancel_event=cancel)
+                self.assertFalse(ok)
+                self.assertEqual(cancel.is_set(), expect)
+
+    def test_cancelled_download_without_coordinator_stops_cleanly(self) -> None:
+        cancel = threading.Event()
+        with (
+            patch.object(ce, "download_vsix", side_effect=ce._DownloadCancelled),
+            patch.object(ce, "install_vsix") as mock_install,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            failures = ce.download_and_install(
+                "code", self.jobs("a", "b"), cancel_event=cancel
+            )
+        self.assertEqual(failures, [])
+        mock_install.assert_not_called()
+
+    def test_multi_install_remove_stops_after_interrupted_child(self) -> None:
+        cfg = {
+            "installations": {
+                "code": {"code_binary": "/usr/bin/code"},
+                "codium": {"code_binary": "/usr/bin/codium"},
+            }
+        }
+        args = argparse.Namespace(
+            code_binary=None,
+            installation=None,
+            extensions=["pub.a", "pub.b", "pub.c"],
+            yes=True,
+        )
+        calls: list[list[str]] = []
+        calls_lock = threading.Lock()
+
+        def fake_run(cmd: list[str], **_kw: object) -> None:
+            with calls_lock:
+                calls.append(cmd)
+            raise subprocess.CalledProcessError(-2, cmd)
+
+        with (
+            patch.object(
+                ce,
+                "get_installed_extensions",
+                return_value={"pub.a": "1.0", "pub.b": "1.0", "pub.c": "1.0"},
+            ),
+            patch.object(ce, "run_code_cmd", side_effect=fake_run),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.handle_remove(args, cfg)
+        # At most each installation's first removal ran; none went on to the next.
+        self.assertLessEqual(len(calls), 2)
+        self.assertTrue(all(cmd[-1] == "pub.a" for cmd in calls))
+
+    def test_ctrl_c_during_search_install_propagates(self) -> None:
+        item = {
+            "id": "pub.a",
+            "publisher": "pub",
+            "name": "a",
+            "displayName": "A",
+            "description": "",
+            "latest": "1.0.0",
+            "eligible": "1.0.0",
+            "is_held_back": False,
+        }
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "run_list_picker", return_value=("i", [True], 0, 0)),
+            patch.object(
+                ce, "install_search_items", side_effect=KeyboardInterrupt
+            ) as mock_install,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ce.interactive_search_flow([item], {}, argparse.Namespace(), {})
+        mock_install.assert_called_once()
+
+    def test_leaving_the_search_picker_with_ctrl_c_still_returns(self) -> None:
+        item = {
+            "id": "pub.a",
+            "publisher": "pub",
+            "name": "a",
+            "displayName": "A",
+            "description": "",
+            "latest": "1.0.0",
+            "eligible": "1.0.0",
+            "is_held_back": False,
+        }
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.object(ce, "HAS_TTY", True),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch.object(ce, "run_list_picker", side_effect=KeyboardInterrupt),
+            patch.object(ce, "install_search_items") as mock_install,
+        ):
+            ce.interactive_search_flow([item], {}, argparse.Namespace(), {})
+        mock_install.assert_not_called()
 
 
 if __name__ == "__main__":

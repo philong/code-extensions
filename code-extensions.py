@@ -28,6 +28,7 @@ import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,8 +41,19 @@ import urllib.request
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from functools import lru_cache
-from typing import IO, NamedTuple, NotRequired, TextIO, TypedDict
+from functools import lru_cache, partial
+from typing import (
+    IO,
+    Generic,
+    NamedTuple,
+    NotRequired,
+    TextIO,
+    TypedDict,
+    TypeVar,
+    cast,
+)
+
+_T = TypeVar("_T")
 
 TomlScalar = str | int | float | bool
 TomlValue = TomlScalar | list[str] | dict[str, object]
@@ -133,6 +145,24 @@ MAX_VSIX_BYTES = 1024 * 1024 * 1024
 # malformed HTTP response (HTTPException), a corrupt compressed body
 # (zlib.error), and the size cap above (ValueError).
 DOWNLOAD_ERRORS = (OSError, http.client.HTTPException, zlib.error, ValueError)
+
+
+class _DownloadCancelled(Exception):
+    """Raised internally when a download is interrupted via cancel_event."""
+
+
+# HTTP statuses that a retry with the same URL and credentials cannot fix. Other
+# 4xx codes (408 Request Timeout, 425 Too Early, 429 Too Many Requests) are
+# transient, so they are left out rather than every 4xx being listed as fatal.
+PERMANENT_HTTP_ERRORS = frozenset((400, 401, 403, 404, 405, 406, 410, 411, 414, 451))
+
+
+def _is_permanent_download_error(err: BaseException) -> bool:
+    """Whether a download failure is permanent for the same URL/credentials."""
+    if isinstance(err, urllib.error.HTTPError):
+        return err.code in PERMANENT_HTTP_ERRORS
+    return isinstance(err, ValueError)
+
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
@@ -399,6 +429,19 @@ def _assert_safe_for_cmd_shell(args: Sequence[str]) -> None:
         )
 
 
+# Exit statuses of a child killed by Ctrl-C: -SIGINT when Python sees the signal
+# itself, 130 from a shell wrapper such as /usr/bin/code, and Windows'
+# STATUS_CONTROL_C_EXIT (0xC000013A) as an unsigned or signed 32-bit value.
+INTERRUPT_EXIT_CODES = frozenset(
+    (-int(signal.SIGINT), 130, 0xC000013A, 0xC000013A - (1 << 32))
+)
+
+
+def is_interrupted_exit(err: subprocess.CalledProcessError) -> bool:
+    """Whether a `code` child exited because the user pressed Ctrl-C."""
+    return err.returncode in INTERRUPT_EXIT_CODES
+
+
 def run_code_cmd(
     args: Sequence[str], retries: int = 3, delay: float = 1.0
 ) -> subprocess.CompletedProcess[str]:
@@ -419,10 +462,15 @@ def run_code_cmd(
                 args, capture_output=True, text=True, check=True, shell=use_shell
             )
         except subprocess.CalledProcessError as e:
+            # An interrupted child (Ctrl-C) must not be relaunched. Other
+            # signal deaths (a segfault, the OOM killer) are exactly the
+            # sporadic failures the retries are for, so only these count.
+            if is_interrupted_exit(e):
+                raise
             if attempt < retries:
                 wait = delay * (2**attempt)
                 cmd_str = " ".join(args)
-                print(
+                console_print(
                     f"{Colors.YELLOW}Warning: Command '{cmd_str}' failed with exit code {e.returncode}. Retrying in {wait:g}s... (attempt {attempt + 1}/{retries}){Colors.ENDC}",
                     file=sys.stderr,
                 )
@@ -468,7 +516,7 @@ def get_installed_extensions(
 ) -> dict[str, str]:
     extensions, error = query_installed_extensions(code_binary)
     if error and not ignore_errors:
-        print(f"{Colors.RED}{error}{Colors.ENDC}", file=sys.stderr)
+        console_print(f"{Colors.RED}{error}{Colors.ENDC}", file=sys.stderr)
         sys.exit(1)
     return extensions
 
@@ -899,7 +947,7 @@ def write_cache_atomically(cache_file: str, payload: object) -> None:
     interrupted, or if two runs cache the same query at once. A reader recovers
     from that by refetching, but it also wastes the entry for a full hour.
     """
-    tmp_path = f"{cache_file}.{os.getpid()}.tmp"
+    tmp_path = f"{cache_file}.{os.getpid()}.{threading.get_ident()}.tmp"
     replaced = False
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -1240,7 +1288,7 @@ def resolve_min_release_age(
     try:
         return parse_age_threshold(age_str), age_str
     except ValueError as e:
-        print(f"{Colors.RED}Error: {e}{Colors.ENDC}", file=sys.stderr)
+        console_print(f"{Colors.RED}Error: {e}{Colors.ENDC}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1390,7 +1438,7 @@ def resolve_service_url(args: object, config: Mapping[str, object]) -> str:
         )
     ).rstrip("/")
     if url.lower().startswith("http://"):
-        print(
+        console_print(
             f"{Colors.YELLOW}Warning: Service URL '{url}' uses insecure HTTP; extension metadata and downloads could be tampered with in transit.{Colors.ENDC}",
             file=sys.stderr,
         )
@@ -2558,32 +2606,42 @@ class ExecutionContext:
         self._min_release_age: datetime.timedelta = datetime.timedelta(0)
         self._min_release_age_str: str = "0"
         self._min_release_age_resolved: bool = False
+        # Reentrant: token resolves service_url under the same lock.
+        self._lock: threading.RLock = threading.RLock()
+        self._vscode_version_lock: threading.Lock = threading.Lock()
 
     # Resolved on demand: resolve_service_url warns about insecure HTTP and
     # resolve_min_release_age exits on an unparseable value, neither of which a
     # command that never consults the setting (`list`, `remove`) should trigger.
     @property
     def service_url(self) -> str:
-        if self._service_url is None:
-            self._service_url = resolve_service_url(self._args, self._config)
-        return self._service_url
+        with self._lock:
+            if self._service_url is None:
+                self._service_url = resolve_service_url(self._args, self._config)
+            return self._service_url
 
     @property
     def token(self) -> str | None:
-        if not self._token_resolved:
-            self._token = resolve_token_for_service(
-                self.service_url, self._args, self._config
-            )
-            self._token_resolved = True
-        return self._token
+        with self._lock:
+            if not self._token_resolved:
+                self._token = resolve_token_for_service(
+                    self.service_url, self._args, self._config
+                )
+                self._token_resolved = True
+            return self._token
 
     def _resolve_min_release_age(self) -> None:
-        if not self._min_release_age_resolved:
-            self._min_release_age, self._min_release_age_str = resolve_min_release_age(
-                getattr(self._args, "min_release_age", None) if self._args else None,
-                self._config,
-            )
-            self._min_release_age_resolved = True
+        with self._lock:
+            if not self._min_release_age_resolved:
+                self._min_release_age, self._min_release_age_str = (
+                    resolve_min_release_age(
+                        getattr(self._args, "min_release_age", None)
+                        if self._args
+                        else None,
+                        self._config,
+                    )
+                )
+                self._min_release_age_resolved = True
 
     @property
     def min_release_age(self) -> datetime.timedelta:
@@ -2597,14 +2655,15 @@ class ExecutionContext:
 
     @property
     def vscode_version(self) -> str | None:
-        if not self._vscode_version_fetched:
-            self._vscode_version = (
-                None
-                if self.no_code_version_check
-                else get_vscode_version(self.code_binary)
-            )
-            self._vscode_version_fetched = True
-        return self._vscode_version
+        with self._vscode_version_lock:
+            if not self._vscode_version_fetched:
+                self._vscode_version = (
+                    None
+                    if self.no_code_version_check
+                    else get_vscode_version(self.code_binary)
+                )
+                self._vscode_version_fetched = True
+            return self._vscode_version
 
 
 # Upper bound on a Retry-After delay. The header comes from the remote
@@ -2619,6 +2678,53 @@ class GalleryQueryError(Exception):
     Raised instead of returning an empty result: callers would otherwise report
     a dead network as "up to date" or "not found" and exit 0.
     """
+
+
+_source_locks_guard = threading.Lock()
+_source_locks: dict[str, threading.RLock] = {}
+
+
+def marketplace_source_key(
+    service_url: str | None, fallback_url: str | None = None
+) -> str:
+    """Return a normalized key identifying a marketplace source for serialization."""
+    url = service_url or fallback_url or ""
+    if is_marketplace_url(url):
+        return "marketplace.visualstudio.com"
+    if is_open_vsx_url(url):
+        return OPEN_VSX_HOST
+    origin = url_origin(url)
+    if origin is not None:
+        scheme, host, port = origin
+        return f"{scheme}://{host}:{port}"
+    return url.strip().rstrip("/").lower()
+
+
+def get_marketplace_source_lock(
+    service_url: str | None, fallback_url: str | None = None
+) -> threading.RLock:
+    """Return the per-marketplace-source lock guarding all HTTP requests to it."""
+    key = marketplace_source_key(service_url, fallback_url)
+    with _source_locks_guard:
+        lock = _source_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _source_locks[key] = lock
+        return lock
+
+
+def _read_valid_cache(cache_file: str | None) -> dict[str, object] | None:
+    if not cache_file or not os.path.exists(cache_file):
+        return None
+    try:
+        if time.time() - os.path.getmtime(cache_file) < 3600:
+            with open(cache_file, encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, dict):
+                return cached
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _post_extension_query(
@@ -2649,15 +2755,9 @@ def _post_extension_query(
         ).hexdigest()
         cache_file = os.path.join(cache_dir, f"{CACHE_FILE_PREFIX}{payload_hash}.json")
 
-        if os.path.exists(cache_file):
-            try:
-                if time.time() - os.path.getmtime(cache_file) < 3600:
-                    with open(cache_file, encoding="utf-8") as f:
-                        cached = json.load(f)
-                    if isinstance(cached, dict):
-                        return cached
-            except (OSError, ValueError):
-                pass
+        cached = _read_valid_cache(cache_file)
+        if cached is not None:
+            return cached
 
     query_endpoint = f"{service_url.rstrip('/')}/extensionquery"
     if "api-version=" not in query_endpoint:
@@ -2677,79 +2777,92 @@ def _post_extension_query(
         method="POST",
     )
 
-    max_retries = 3
-    backoff = 2.0
-    err: Exception | None = None
-    for attempt in range(max_retries + 1):
-        retry_reason = None
-        retry_after = None
-        try:
-            with _url_opener.open(req, timeout=30) as response:
-                resp_data = json.loads(response.read().decode("utf-8"))
-            # A gallery that answers with a bare list or string is as useless to
-            # every caller as a failed request, so report it the same way.
-            if not isinstance(resp_data, dict):
-                return None
-            if cache_file:
-                write_cache_atomically(cache_file, resp_data)
-            return resp_data
-        except urllib.error.HTTPError as e:
-            err = e
-            if 500 <= e.code < 600:
-                retry_reason = f"returned HTTP status {e.code}"
-            elif e.code == 429:
-                retry_reason = "rate limited (HTTP 429)"
-                ra = e.headers.get("Retry-After")
-                if ra and ra.strip().isdigit():
-                    retry_after = min(float(ra.strip()), MAX_RETRY_AFTER_SECONDS)
-        except (urllib.error.URLError, TimeoutError) as e:
-            err = e
-            # urllib wraps any OSError raised while connecting or sending into
-            # URLError, so a refused or reset connection arrives here rather
-            # than in the ConnectionError clause below, which only ever sees
-            # failures raised while reading the response body.
-            cause = getattr(e, "reason", None)
-            reason = str(cause if cause is not None else e).lower()
-            if (
-                isinstance(e, TimeoutError)
-                or isinstance(cause, TimeoutError)
-                or "timed out" in reason
-                or "timeout" in reason
-            ):
-                retry_reason = "request timed out"
-            elif isinstance(cause, ConnectionError):
-                retry_reason = "connection failed"
-        except (
-            json.JSONDecodeError,
-            UnicodeDecodeError,
-            http.client.HTTPException,
-            ConnectionError,
-        ) as e:
-            err = e
-            if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)):
-                retry_reason = "returned invalid or truncated JSON response"
-            else:
-                retry_reason = "connection interrupted or incomplete read"
-        # Deliberate last resort: every transient failure is classified above,
-        # so anything left is unforeseen and must not abort a bulk update
-        # midway. It is reported, without a retry_reason, as a plain failure.
-        except Exception as e:  # noqa: BLE001
-            err = e
+    with get_marketplace_source_lock(service_url):
+        cached = _read_valid_cache(cache_file)
+        if cached is not None:
+            return cached
 
-        if retry_reason and attempt < max_retries:
-            delay = retry_after if retry_after is not None else backoff
-            print(
-                f"{Colors.YELLOW}Marketplace API {retry_reason}. Retrying in {delay}s... (attempt {attempt + 1}/{max_retries}){Colors.ENDC}",
-                file=sys.stderr,
-            )
-            time.sleep(delay)
-            backoff *= 2.0
-        else:
-            print(
-                f"{Colors.RED}Failed to query marketplace API: {err}{Colors.ENDC}",
-                file=sys.stderr,
-            )
-            break
+        max_retries = 3
+        backoff = 2.0
+        err: Exception | None = None
+        session = _current_gallery_session()
+        cancel_event = session.cancel_event if session is not None else None
+        for attempt in range(max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            retry_reason = None
+            retry_after = None
+            try:
+                with _url_opener.open(req, timeout=30) as response:
+                    resp_data = json.loads(response.read().decode("utf-8"))
+                # A gallery that answers with a bare list or string is as useless to
+                # every caller as a failed request, so report it the same way.
+                if not isinstance(resp_data, dict):
+                    return None
+                if cache_file:
+                    write_cache_atomically(cache_file, resp_data)
+                return resp_data
+            except urllib.error.HTTPError as e:
+                err = e
+                if 500 <= e.code < 600:
+                    retry_reason = f"returned HTTP status {e.code}"
+                elif e.code == 429:
+                    retry_reason = "rate limited (HTTP 429)"
+                    ra = e.headers.get("Retry-After")
+                    if ra and ra.strip().isdigit():
+                        retry_after = min(float(ra.strip()), MAX_RETRY_AFTER_SECONDS)
+            except (urllib.error.URLError, TimeoutError) as e:
+                err = e
+                # urllib wraps any OSError raised while connecting or sending into
+                # URLError, so a refused or reset connection arrives here rather
+                # than in the ConnectionError clause below, which only ever sees
+                # failures raised while reading the response body.
+                cause = getattr(e, "reason", None)
+                reason = str(cause if cause is not None else e).lower()
+                if (
+                    isinstance(e, TimeoutError)
+                    or isinstance(cause, TimeoutError)
+                    or "timed out" in reason
+                    or "timeout" in reason
+                ):
+                    retry_reason = "request timed out"
+                elif isinstance(cause, ConnectionError):
+                    retry_reason = "connection failed"
+            except (
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                http.client.HTTPException,
+                ConnectionError,
+            ) as e:
+                err = e
+                if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)):
+                    retry_reason = "returned invalid or truncated JSON response"
+                else:
+                    retry_reason = "connection interrupted or incomplete read"
+            # Deliberate last resort: every transient failure is classified above,
+            # so anything left is unforeseen and must not abort a bulk update
+            # midway. It is reported, without a retry_reason, as a plain failure.
+            except Exception as e:  # noqa: BLE001
+                err = e
+
+            if retry_reason and attempt < max_retries:
+                delay = retry_after if retry_after is not None else backoff
+                console_print(
+                    f"{Colors.YELLOW}Marketplace API {retry_reason}. Retrying in {delay}s... (attempt {attempt + 1}/{max_retries}){Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        return None
+                else:
+                    time.sleep(delay)
+                backoff *= 2.0
+            else:
+                console_print(
+                    f"{Colors.RED}Failed to query marketplace API: {err}{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                break
 
     return None
 
@@ -2764,6 +2877,74 @@ GALLERY_QUERY_FLAGS = 0x1 | 0x4 | 0x10
 # (0x200). A search only needs summary fields; each hit is re-queried below for
 # the full version list the eligibility filters consume.
 GALLERY_SEARCH_FLAGS = 0x2 | 0x10 | 0x80 | 0x100 | 0x200
+
+
+class _GallerySession:
+    """In-memory per-ID metadata cache shared across installations in one run."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[
+            tuple[str, str | None], dict[str, ExtensionMetadata | None]
+        ] = {}
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def lookup(
+        self, service_url: str, token: str | None, ext_ids: Sequence[str]
+    ) -> tuple[dict[str, ExtensionMetadata], list[str]]:
+        key = (service_url, token)
+        found: dict[str, ExtensionMetadata] = {}
+        missing: list[str] = []
+        with self._lock:
+            bucket = self._entries.get(key)
+            if bucket is None:
+                return found, list(ext_ids)
+            for ext_id in ext_ids:
+                norm = ext_id.lower()
+                if norm in bucket:
+                    meta = bucket[norm]
+                    if meta is not None:
+                        found[norm] = meta
+                else:
+                    missing.append(ext_id)
+        return found, missing
+
+    def store(
+        self,
+        service_url: str,
+        token: str | None,
+        batch_ids: Sequence[str],
+        returned: Mapping[str, ExtensionMetadata],
+    ) -> None:
+        key = (service_url, token)
+        with self._lock:
+            bucket = self._entries.setdefault(key, {})
+            for ext_id in batch_ids:
+                norm = ext_id.lower()
+                bucket[norm] = returned.get(norm)
+
+
+# Set and cleared on the main thread only; worker threads just read it.
+_active_gallery_session: _GallerySession | None = None
+
+
+@contextlib.contextmanager
+def _gallery_session() -> Iterator[_GallerySession]:
+    global _active_gallery_session
+    previous = _active_gallery_session
+    session = _GallerySession()
+    _active_gallery_session = session
+    try:
+        yield session
+    finally:
+        _active_gallery_session = previous
+
+
+def _current_gallery_session() -> _GallerySession | None:
+    return _active_gallery_session
 
 
 def query_marketplace_extensions(
@@ -2782,12 +2963,20 @@ def query_marketplace_extensions(
     if not ext_ids:
         return {}
 
-    batch_size = 50
+    session = _current_gallery_session()
     extension_map: dict[str, ExtensionMetadata] = {}
+    remaining_ids: Sequence[str] = ext_ids
+    if session is not None:
+        cached_map, remaining_ids = session.lookup(service_url, token, ext_ids)
+        extension_map.update(cached_map)
+        if not remaining_ids:
+            return extension_map
+
+    batch_size = 50
     batch_failed: list[str] = []
 
-    for i in range(0, len(ext_ids), batch_size):
-        batch = ext_ids[i : i + batch_size]
+    for i in range(0, len(remaining_ids), batch_size):
+        batch = remaining_ids[i : i + batch_size]
         criteria = [{"filterType": 8, "value": "Microsoft.VisualStudio.Code"}]
         for ext_id in batch:
             criteria.append({"filterType": 7, "value": ext_id})
@@ -2817,20 +3006,22 @@ def query_marketplace_extensions(
             batch_failed.extend(batch)
             continue
 
+        batch_returned: dict[str, ExtensionMetadata] = {}
         results = resp_data.get("results", [])
-        if not results or not isinstance(results, list):
-            continue
+        if results and isinstance(results, list):
+            extensions = (
+                results[0].get("extensions", []) if isinstance(results[0], dict) else []
+            )
+            if isinstance(extensions, list):
+                for ext in extensions:
+                    ident = extension_identity(ext)
+                    if not ident.publisher or not ident.name:
+                        continue
+                    extension_map[ident.full_id] = ext
+                    batch_returned[ident.full_id] = ext
 
-        extensions = (
-            results[0].get("extensions", []) if isinstance(results[0], dict) else []
-        )
-        if not isinstance(extensions, list):
-            continue
-        for ext in extensions:
-            ident = extension_identity(ext)
-            if not ident.publisher or not ident.name:
-                continue
-            extension_map[ident.full_id] = ext
+        if session is not None:
+            session.store(service_url, token, batch, batch_returned)
 
     if failed_ids is not None:
         failed_ids.extend(batch_failed)
@@ -3132,9 +3323,23 @@ class InstallJob(NamedTuple):
 # which lifts the progress line out of the way and redraws it underneath.
 _console_lock = threading.Lock()
 _progress_line: str | None = None
+_thread_log_prefix = threading.local()
+
+
+@contextlib.contextmanager
+def _scoped_log_prefix(prefix: str) -> Iterator[None]:
+    prev: str = getattr(_thread_log_prefix, "prefix", "")
+    _thread_log_prefix.prefix = prefix
+    try:
+        yield
+    finally:
+        _thread_log_prefix.prefix = prev
 
 
 def console_print(message: str, file: TextIO | None = None) -> None:
+    prefix: str = getattr(_thread_log_prefix, "prefix", "")
+    if prefix and not message.startswith(prefix):
+        message = f"{prefix}{message}"
     with _console_lock:
         if _progress_line is not None:
             sys.stdout.write("\r" + " " * display_width(_progress_line) + "\r")
@@ -3158,26 +3363,161 @@ def set_progress_line(text: str | None) -> None:
         _progress_line = text
 
 
-def install_vsix(code_binary: Sequence[str], job: InstallJob, cleanup: bool) -> bool:
-    """Install a downloaded .vsix with the code CLI; True on success."""
+class _DownloadCoordinator:
+    """Coordinate shared .vsix downloads and cache eviction across installations."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._inflight: set[str] = set()
+        self._active_users: dict[str, tuple[tuple[str, str], int]] = {}
+        self._completed: dict[str, tuple[str, str]] = {}
+        self._failed: dict[tuple[str, str, str, str | None], str] = {}
+        self._failed_cached: set[str] = set()
+        self._succeeded_cached: set[str] = set()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        with self._cond:
+            self._cancelled = True
+            self._cond.notify_all()
+
+    def _inc_active(self, path_key: str, source_id: tuple[str, str]) -> None:
+        existing = self._active_users.get(path_key)
+        if existing is not None and existing[0] == source_id:
+            self._active_users[path_key] = (source_id, existing[1] + 1)
+        else:
+            self._active_users[path_key] = (source_id, 1)
+
+    def _dec_active(self, path_key: str) -> None:
+        existing = self._active_users.get(path_key)
+        if existing is None:
+            return
+        if existing[1] <= 1:
+            self._active_users.pop(path_key, None)
+        else:
+            self._active_users[path_key] = (existing[0], existing[1] - 1)
+
+    def claim_download(
+        self,
+        filepath: str,
+        reuse_existing: bool,
+        service_url: str | None = None,
+        url: str = "",
+        token: str | None = None,
+    ) -> tuple[str, str | None]:
+        path_key = os.path.abspath(filepath)
+        source_id = (service_url or "", url)
+        fail_key = (path_key, service_url or "", url, token)
+        with self._cond:
+            while not self._cancelled and (
+                path_key in self._inflight
+                or (
+                    path_key in self._active_users
+                    and self._active_users[path_key][0] != source_id
+                    and self._active_users[path_key][1] > 0
+                )
+            ):
+                self._cond.wait()
+            if self._cancelled:
+                return "cancelled", None
+            if self._completed.get(path_key) == source_id:
+                self._inc_active(path_key, source_id)
+                return "reused", None
+            if fail_key in self._failed:
+                return "failed", self._failed[fail_key]
+            if reuse_existing and is_reusable_package(filepath):
+                self._inc_active(path_key, source_id)
+                return "cached", None
+            if self._completed.get(path_key) != source_id:
+                self._completed.pop(path_key, None)
+            self._inflight.add(path_key)
+            self._inc_active(path_key, source_id)
+            return "download", None
+
+    def finish_download(
+        self,
+        filepath: str,
+        *,
+        service_url: str | None = None,
+        url: str = "",
+        token: str | None = None,
+        succeeded: bool = False,
+        error: str | None = None,
+    ) -> None:
+        path_key = os.path.abspath(filepath)
+        source_id = (service_url or "", url)
+        with self._cond:
+            self._inflight.discard(path_key)
+            if succeeded:
+                self._completed[path_key] = source_id
+            else:
+                self._dec_active(path_key)
+                if error is not None:
+                    self._failed[(path_key, service_url or "", url, token)] = error
+            self._cond.notify_all()
+
+    def release_file(self, filepath: str) -> None:
+        path_key = os.path.abspath(filepath)
+        with self._cond:
+            self._dec_active(path_key)
+            self._cond.notify_all()
+
+    def record_cached_install_result(self, filepath: str, succeeded: bool) -> None:
+        key = os.path.abspath(filepath)
+        with self._cond:
+            if succeeded:
+                self._succeeded_cached.add(key)
+            else:
+                self._failed_cached.add(key)
+
+    def cleanup_failed_cache_entries(self) -> None:
+        with self._cond:
+            to_remove = list(self._failed_cached - self._succeeded_cached)
+        for path in to_remove:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+
+# Lock annotations below are quoted: threading.RLock is a factory function,
+# not a class, so `threading.RLock | None` would raise TypeError when the
+# signature is evaluated at import.
+def install_vsix(
+    code_binary: Sequence[str],
+    job: InstallJob,
+    cleanup: bool,
+    prefix: str = "",
+    ext_dir_lock: "threading.RLock | None" = None,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    """Install a downloaded .vsix with the code CLI; True on success.
+
+    A child killed by Ctrl-C sets cancel_event, so the caller stops at once
+    rather than racing the main thread's own cancel to the next queued job.
+    """
     label = f"{Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC}"
     installed = False
+    lock_cm: contextlib.AbstractContextManager[object] = (
+        ext_dir_lock if ext_dir_lock is not None else contextlib.nullcontext()
+    )
     try:
         cmd = [*code_binary, "--install-extension", job.filepath]
         if job.force:
             cmd.append("--force")
-        run_code_cmd(cmd, retries=0)
-        console_print(f"  {Colors.GREEN}✓{Colors.ENDC} Installed {label}.")
+        with lock_cm:
+            run_code_cmd(cmd, retries=0)
+        console_print(f"{prefix}  {Colors.GREEN}✓{Colors.ENDC} Installed {label}.")
         installed = True
     except subprocess.CalledProcessError as e:
+        if cancel_event is not None and is_interrupted_exit(e):
+            cancel_event.set()
         console_print(
-            f"  {Colors.RED}✗ Installation of {job.display_id} failed: {e.stderr.strip() or e}{Colors.ENDC}",
+            f"{prefix}  {Colors.RED}✗ Installation of {job.display_id} failed: {(e.stderr or '').strip() or e}{Colors.ENDC}",
             file=sys.stderr,
         )
     # run_code_cmd raises OSError when the binary is missing or unexecutable.
     except OSError as e:
         console_print(
-            f"  {Colors.RED}✗ Installation of {job.display_id} failed: {e}{Colors.ENDC}",
+            f"{prefix}  {Colors.RED}✗ Installation of {job.display_id} failed: {e}{Colors.ENDC}",
             file=sys.stderr,
         )
 
@@ -3194,18 +3534,22 @@ def download_and_install(
     service_url: str | None = None,
     cleanup: bool = False,
     reuse_existing: bool = False,
+    prefix: str = "",
+    show_progress: bool | None = None,
+    coordinator: _DownloadCoordinator | None = None,
+    cancel_event: threading.Event | None = None,
+    ext_dir_lock: "threading.RLock | None" = None,
 ) -> list[str]:
     """Download each job's .vsix and install it with the code CLI.
 
     Shared by `install` and `update` so the two cannot drift. Downloads run one
-    at a time on this thread - a single gallery host, so parallel requests would
-    only invite throttling - while a worker thread installs each package as soon
-    as it lands. Returns the display ids that failed to download or install. A
-    failed download skips the install (the partial file is already removed by
-    download_vsix); a failed install still removes the file when cleanup is set.
-    With reuse_existing, a valid package already at a job's path is installed
-    without downloading it again, and one that fails to install is removed so
-    the next run fetches it afresh.
+    at a time per marketplace source while a worker thread installs each package
+    as soon as it lands. Returns the display ids that failed to download or
+    install. A failed download skips the install (the partial file is already
+    removed by download_vsix); a failed install still removes the file when
+    cleanup is set. With reuse_existing, a valid package already at a job's path
+    is installed without downloading it again, and one that fails to install is
+    removed so the next run fetches it afresh.
     """
     # Accept a raw string as well as a parsed list, like the other code-CLI
     # helpers, so callers cannot pass "code" and unpack it into characters.
@@ -3217,65 +3561,183 @@ def download_and_install(
     def installer() -> None:
         try:
             while (job := ready.get()) is not None:
-                if not install_vsix(parsed_code_binary, job, cleanup):
+                if cancel_event is not None and cancel_event.is_set():
+                    # Ctrl-C reaches only the main thread: drop every job
+                    # still queued instead of installing them one by one.
+                    if coordinator is not None:
+                        coordinator.release_file(job.filepath)
+                    continue
+                try:
+                    ok = install_vsix(
+                        parsed_code_binary,
+                        job,
+                        cleanup,
+                        prefix=prefix,
+                        ext_dir_lock=ext_dir_lock,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    if coordinator is not None:
+                        coordinator.release_file(job.filepath)
+                if not ok:
                     failures.append(job.display_id)
                     if reuse_existing:
-                        # Reusing a cached package refreshes its age, so one
-                        # that fails to install would never leave the cache.
-                        with contextlib.suppress(OSError):
-                            os.remove(job.filepath)
+                        if coordinator is not None:
+                            coordinator.record_cached_install_result(
+                                job.filepath, False
+                            )
+                        else:
+                            # Reusing a cached package refreshes its age, so one
+                            # that fails to install would never leave the cache.
+                            with contextlib.suppress(OSError):
+                                os.remove(job.filepath)
+                elif reuse_existing and coordinator is not None:
+                    coordinator.record_cached_install_result(job.filepath, True)
         except BaseException as e:  # noqa: BLE001 - re-raised on the main thread
             worker_errors.append(e)
+
+    def _run_download(job: InstallJob) -> None:
+        console_print(
+            f"{prefix}Downloading {Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC} ({job.platform})..."
+        )
+        download_vsix(
+            job.url,
+            job.filepath,
+            token=token,
+            service_url=service_url,
+            show_progress=show_progress,
+            cancel_event=cancel_event,
+        )
+
+    def _drain_ready() -> None:
+        with contextlib.suppress(queue.Empty):
+            while True:
+                dropped = ready.get_nowait()
+                if dropped is not None and coordinator is not None:
+                    coordinator.release_file(dropped.filepath)
+
+    def _drain_and_join() -> None:
+        _drain_ready()
+        ready.put(None)
+        worker.join()
+        _drain_ready()
 
     # Daemon, so a second Ctrl-C while waiting on an install still exits.
     worker = threading.Thread(target=installer, name="vsix-installer", daemon=True)
     worker.start()
     queued: set[str] = set()
+    cancelled = False
     try:
         for job in jobs:
             if not worker.is_alive():
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
                 break
             # A second job for the same file would truncate it while the worker
             # installs it, or find it already removed by cleanup.
             if job.filepath in queued:
                 continue
             queued.add(job.filepath)
+
+            if coordinator is not None:
+                status, err_msg = coordinator.claim_download(
+                    job.filepath,
+                    reuse_existing,
+                    service_url=service_url,
+                    url=job.url,
+                    token=token,
+                )
+                if status == "cancelled":
+                    cancelled = True
+                    break
+                if status in ("cached", "reused"):
+                    with contextlib.suppress(OSError):
+                        os.utime(job.filepath)
+                    console_print(
+                        f"{prefix}Using cached {Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC} ({job.platform})."
+                    )
+                    ready.put(job)
+                    continue
+                if status == "failed":
+                    console_print(
+                        f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {err_msg}{Colors.ENDC}",
+                        file=sys.stderr,
+                    )
+                    failures.append(job.display_id)
+                    continue
+                succeeded = False
+                permanent_err: str | None = None
+                dl_cancelled = False
+                try:
+                    # download_vsix holds the source lock and checks the
+                    # cancel event once it has it.
+                    _run_download(job)
+                    succeeded = True
+                except _DownloadCancelled:
+                    dl_cancelled = True
+                except DOWNLOAD_ERRORS as e:
+                    if _is_permanent_download_error(e):
+                        permanent_err = str(e)
+                    console_print(
+                        f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {e}{Colors.ENDC}",
+                        file=sys.stderr,
+                    )
+                    failures.append(job.display_id)
+                finally:
+                    coordinator.finish_download(
+                        job.filepath,
+                        service_url=service_url,
+                        url=job.url,
+                        token=token,
+                        succeeded=succeeded,
+                        error=permanent_err
+                        if (not succeeded and not dl_cancelled)
+                        else None,
+                    )
+                if dl_cancelled:
+                    cancelled = True
+                    break
+                if not succeeded:
+                    continue
+                ready.put(job)
+                continue
+
             if reuse_existing and is_reusable_package(job.filepath):
                 # Refresh the mtime the cache ages packages by.
                 with contextlib.suppress(OSError):
                     os.utime(job.filepath)
                 console_print(
-                    f"Using cached {Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC} ({job.platform})."
+                    f"{prefix}Using cached {Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC} ({job.platform})."
                 )
                 ready.put(job)
                 continue
-            console_print(
-                f"Downloading {Colors.CYAN}{job.display_id}{Colors.ENDC} v{Colors.GREEN}{job.version}{Colors.ENDC} ({job.platform})..."
-            )
             try:
-                download_vsix(
-                    job.url, job.filepath, token=token, service_url=service_url
-                )
+                _run_download(job)
+            except _DownloadCancelled:
+                cancelled = True
+                break
             except DOWNLOAD_ERRORS as e:
                 console_print(
-                    f"{Colors.RED}✗ Download of {job.display_id} failed: {e}{Colors.ENDC}",
+                    f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {e}{Colors.ENDC}",
                     file=sys.stderr,
                 )
                 failures.append(job.display_id)
                 continue
             ready.put(job)
-        ready.put(None)
-        worker.join()
+
+        if cancelled or not worker.is_alive():
+            _drain_and_join()
+        else:
+            ready.put(None)
+            worker.join()
+            _drain_ready()
     except BaseException:
         # Interrupted, possibly while waiting on the last installs: drop the
         # queued ones and wait for the worker, since the caller is about to
         # delete the download directory. The same Ctrl-C reaches the running
         # `code` child, so that install is cut short and reported as failed.
-        with contextlib.suppress(queue.Empty):
-            while True:
-                ready.get_nowait()
-        ready.put(None)
-        worker.join()
+        _drain_and_join()
         raise
 
     if worker_errors:
@@ -3359,6 +3821,28 @@ def resolve_extensions_dir(
     return None
 
 
+_ext_dir_locks_guard = threading.Lock()
+_ext_dir_locks: dict[str, threading.RLock] = {}
+
+
+def get_extensions_dir_lock(
+    code_binary: Sequence[str], configured_dir: str | None = None
+) -> threading.RLock:
+    """Return a per-extensions-dir lock so mutating CLI calls never race on extensions.json."""
+    ext_dir = resolve_extensions_dir(code_binary, configured_dir)
+    key = (
+        f"dir:{os.path.realpath(ext_dir)}"
+        if ext_dir
+        else f"bin:{' '.join(code_binary)}"
+    )
+    with _ext_dir_locks_guard:
+        lock = _ext_dir_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ext_dir_locks[key] = lock
+        return lock
+
+
 def _read_extensions_json(
     code_binary: Sequence[str], configured_extensions_dir: str | None
 ) -> tuple[str, list[object]] | None:
@@ -3434,6 +3918,8 @@ def restore_auto_update(
     code_binary: Sequence[str],
     ext_ids: Iterable[str],
     configured_extensions_dir: str | None = None,
+    prefix: str = "",
+    ext_dir_lock: "threading.RLock | None" = None,
 ) -> int:
     """Clear metadata.pinned in extensions.json for the given extensions.
 
@@ -3445,44 +3931,48 @@ def restore_auto_update(
     ext_ids = list(ext_ids)
     if not ext_ids:
         return 0
-    loaded = _read_extensions_json(code_binary, configured_extensions_dir)
-    if loaded is None:
-        return 0
-    ext_json_path, entries = loaded
-
-    unpinned = 0
-    for _, metadata in _matching_metadata(entries, ext_ids):
-        if metadata and metadata.get("pinned") is True:
-            metadata["pinned"] = False
-            unpinned += 1
-
-    if unpinned > 0:
-        tmp_path = f"{ext_json_path}.{os.getpid()}.tmp"
-        replaced = False
-        try:
-            mode = os.stat(ext_json_path).st_mode & 0o777
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(entries, f, separators=(",", ":"))
-            if os.name != "nt":
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp_path, mode)
-            os.replace(tmp_path, ext_json_path)
-            replaced = True
-        except OSError as e:
-            print(
-                f"{Colors.YELLOW}Warning: Failed to write '{ext_json_path}': {e}{Colors.ENDC}",
-                file=sys.stderr,
-            )
+    lock = ext_dir_lock or get_extensions_dir_lock(
+        code_binary, configured_extensions_dir
+    )
+    with lock:
+        loaded = _read_extensions_json(code_binary, configured_extensions_dir)
+        if loaded is None:
             return 0
-        finally:
-            if not replaced:
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
-        console_print(
-            f"  {Colors.GREEN}✓{Colors.ENDC} Restored auto-update for {unpinned} extension(s)."
-        )
+        ext_json_path, entries = loaded
 
-    return unpinned
+        unpinned = 0
+        for _, metadata in _matching_metadata(entries, ext_ids):
+            if metadata and metadata.get("pinned") is True:
+                metadata["pinned"] = False
+                unpinned += 1
+
+        if unpinned > 0:
+            tmp_path = f"{ext_json_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            replaced = False
+            try:
+                mode = os.stat(ext_json_path).st_mode & 0o777
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(entries, f, separators=(",", ":"))
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp_path, mode)
+                os.replace(tmp_path, ext_json_path)
+                replaced = True
+            except OSError as e:
+                console_print(
+                    f"{prefix}{Colors.YELLOW}Warning: Failed to write '{ext_json_path}': {e}{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                return 0
+            finally:
+                if not replaced:
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp_path)
+            console_print(
+                f"{prefix}  {Colors.GREEN}✓{Colors.ENDC} Restored auto-update for {unpinned} extension(s)."
+            )
+
+        return unpinned
 
 
 def open_for_download(filepath: str) -> int:
@@ -3498,11 +3988,15 @@ def download_vsix(
     filepath: str,
     token: str | None = None,
     service_url: str | None = None,
+    show_progress: bool | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     parent = os.path.dirname(filepath)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    show_progress = sys.stdout.isatty()
+    effective_show_progress = (
+        sys.stdout.isatty() if show_progress is None else show_progress
+    )
 
     if not token and (
         is_open_vsx_url(url) or (service_url and is_open_vsx_url(service_url))
@@ -3532,67 +4026,77 @@ def download_vsix(
         headers=headers,
     )
 
-    with _url_opener.open(req, timeout=30) as response:
-        content_encoding = response.headers.get("Content-Encoding", "").lower()
-        total_size_hdr = response.headers.get("Content-Length")
-        total_size: int | None = None
-        if total_size_hdr:
+    with get_marketplace_source_lock(service_url, url):
+        if cancel_event is not None and cancel_event.is_set():
+            raise _DownloadCancelled()
+        with _url_opener.open(req, timeout=30) as response:
+            content_encoding = response.headers.get("Content-Encoding", "").lower()
+            total_size_hdr = response.headers.get("Content-Length")
+            total_size: int | None = None
+            if total_size_hdr:
+                try:
+                    total_size = int(total_size_hdr)
+                except ValueError:
+                    total_size = None
+
+            # Marketplace serves /vspackage gzip-encoded; decompress as we go rather
+            # than holding both the compressed and expanded package in memory.
+            decompressor = None
+            if content_encoding == "gzip":
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            elif content_encoding == "deflate":
+                decompressor = zlib.decompressobj()
+
+            bytes_read = 0
+            bytes_written = 0
+            chunk_size = 32768
+            ok = False
+
+            # The package only appears under its final name once complete, so a
+            # killed run cannot leave a truncated file for the cache to reuse.
+            part_path = f"{filepath}.{os.getpid()}.{threading.get_ident()}.part"
+            fd = open_for_download(part_path)
             try:
-                total_size = int(total_size_hdr)
-            except ValueError:
-                total_size = None
+                with os.fdopen(fd, "wb") as f:
 
-        # Marketplace serves /vspackage gzip-encoded; decompress as we go rather
-        # than holding both the compressed and expanded package in memory.
-        decompressor = None
-        if content_encoding == "gzip":
-            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        elif content_encoding == "deflate":
-            decompressor = zlib.decompressobj()
+                    def emit(data: bytes) -> None:
+                        nonlocal bytes_written
+                        if not data:
+                            return
+                        bytes_written += len(data)
+                        if bytes_written > MAX_VSIX_BYTES:
+                            raise ValueError(
+                                f"package exceeds the {MAX_VSIX_BYTES // (1024 * 1024)}MB limit"
+                            )
+                        f.write(data)
 
-        bytes_read = 0
-        bytes_written = 0
-        chunk_size = 32768
-        ok = False
-
-        # The package only appears under its final name once complete, so a
-        # killed run cannot leave a truncated file for the cache to reuse.
-        part_path = f"{filepath}.{os.getpid()}.part"
-        fd = open_for_download(part_path)
-        try:
-            with os.fdopen(fd, "wb") as f:
-
-                def emit(data: bytes) -> None:
-                    nonlocal bytes_written
-                    if not data:
-                        return
-                    bytes_written += len(data)
-                    if bytes_written > MAX_VSIX_BYTES:
-                        raise ValueError(
-                            f"package exceeds the {MAX_VSIX_BYTES // (1024 * 1024)}MB limit"
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _DownloadCancelled()
+                        chunk = response.read(chunk_size)
+                        if not chunk:
+                            break
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _DownloadCancelled()
+                        bytes_read += len(chunk)
+                        emit(decompressor.decompress(chunk) if decompressor else chunk)
+                        report_download_progress(
+                            effective_show_progress, bytes_read, total_size
                         )
-                    f.write(data)
 
-                while True:
-                    chunk = response.read(chunk_size)
-                    if not chunk:
-                        break
-                    bytes_read += len(chunk)
-                    emit(decompressor.decompress(chunk) if decompressor else chunk)
-                    report_download_progress(show_progress, bytes_read, total_size)
-
-                if decompressor:
-                    emit(decompressor.flush())
-            os.replace(part_path, filepath)
-            ok = True
-        finally:
-            # Close the progress line either way, so what follows - the next
-            # download or an error - starts on a line of its own.
-            set_progress_line(None)
-            if not ok:
-                # Never leave a truncated package behind for `--install-extension`.
-                with contextlib.suppress(OSError):
-                    os.remove(part_path)
+                    if decompressor:
+                        emit(decompressor.flush())
+                os.replace(part_path, filepath)
+                ok = True
+            finally:
+                # Close the progress line either way, so what follows - the next
+                # download or an error - starts on a line of its own.
+                if effective_show_progress:
+                    set_progress_line(None)
+                if not ok:
+                    # Never leave a truncated package behind for `--install-extension`.
+                    with contextlib.suppress(OSError):
+                        os.remove(part_path)
 
 
 def report_download_progress(
@@ -3737,14 +4241,21 @@ def format_action_bar(items: Sequence[tuple[str, str, str]]) -> str:
     return f"{Colors.BOLD}Actions:{Colors.ENDC} " + "   ".join(formatted)
 
 
-def prompt_yes_no(question: str, default: bool = False) -> bool:
+def prompt_yes_no(
+    question: str, default: bool = False, *, raise_on_interrupt: bool = False
+) -> bool:
     suffix = " [Y/n] " if default else " [y/N] "
     try:
         reply = input(f"{Colors.YELLOW}{question}{suffix}{Colors.ENDC}").strip().lower()
         if not reply:
             return default
         return reply.startswith("y")
-    except (KeyboardInterrupt, EOFError):
+    except KeyboardInterrupt:
+        print()
+        if raise_on_interrupt:
+            raise
+        return False
+    except EOFError:
         print()
         return False
 
@@ -3760,45 +4271,243 @@ def print_installation_header(
     print(f"{Colors.BOLD}{Colors.BLUE}==> Installation: {label}{Colors.ENDC}")
 
 
-def run_for_installations(
-    targets: Sequence[InstallationTarget],
-    action: Callable[[dict[str, object]], None],
-) -> None:
-    """Run an action for each installation, continuing past per-target failures."""
-    if len(targets) == 1:
-        action(targets[0].config)
-        return
+class _DaemonTasks(Generic[_T]):
+    """Callables started on daemon threads now, their results collected later.
 
-    failed_targets: list[str] = []
-    for idx, target in enumerate(targets):
-        print_installation_header(target, idx, len(targets))
-        label = target.name or f"installation #{idx + 1}"
+    Daemon threads let a second Ctrl-C exit at once instead of blocking on
+    ThreadPoolExecutor's non-daemon atexit join. Each thread keeps the log
+    prefix of the thread that started it.
+    """
+
+    def __init__(self, callables: Sequence[Callable[[], _T]]) -> None:
+        self._results: list[_T | None] = [None] * len(callables)
+        self._errors: list[BaseException | None] = [None] * len(callables)
+        inherited_prefix: str = getattr(_thread_log_prefix, "prefix", "")
+
+        def _worker(idx: int, fn: Callable[[], _T]) -> None:
+            with _scoped_log_prefix(inherited_prefix):
+                try:
+                    self._results[idx] = fn()
+                except BaseException as e:  # noqa: BLE001 - re-raised by join()
+                    self._errors[idx] = e
+
+        self._threads = [
+            threading.Thread(
+                target=_worker, args=(i, fn), name=f"ce-worker-{i}", daemon=True
+            )
+            for i, fn in enumerate(callables)
+        ]
+        for th in self._threads:
+            th.start()
+
+    def join(self, on_interrupt: Callable[[], None] | None = None) -> list[_T]:
+        """Wait for every callable; re-raise the first error, else the results.
+
+        On Ctrl-C, on_interrupt runs (to tell the workers to stop) and the
+        workers are still waited for before the KeyboardInterrupt propagates.
+        """
         try:
-            action(target.config)
-        except GalleryQueryError as e:
-            print(f"{Colors.RED}Error ({label}): {e}{Colors.ENDC}", file=sys.stderr)
-            failed_targets.append(label)
-        except SystemExit as e:
-            if e.code in (0, None):
-                raise
-            failed_targets.append(label)
+            for th in self._threads:
+                th.join()
+        except KeyboardInterrupt:
+            if on_interrupt is not None:
+                on_interrupt()
+            # A worker blocked in a network read only sees the cancel when the
+            # read returns (up to its 30s timeout). Say so; the threads are
+            # daemons, so a second Ctrl-C ends the process at once.
+            self._threads[0].join(timeout=0.5)
+            if any(th.is_alive() for th in self._threads):
+                console_print(
+                    f"{Colors.YELLOW}Stopping... waiting for running requests to finish (press Ctrl-C again to quit now).{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+            for th in self._threads:
+                th.join()
+            raise
+        for err in self._errors:
+            if err is not None:
+                raise err
+        return cast(list[_T], self._results)
 
-    if failed_targets:
+
+def _run_daemon_tasks(
+    callables: Sequence[Callable[[], _T]],
+    on_interrupt: Callable[[], None] | None = None,
+) -> list[_T]:
+    """Run callables concurrently and return their results in order.
+
+    A single callable runs on the calling thread, so Ctrl-C reaches it
+    directly, as it did before installations ran in parallel.
+    """
+    if len(callables) == 1:
+        try:
+            return [callables[0]()]
+        except KeyboardInterrupt:
+            if on_interrupt is not None:
+                on_interrupt()
+            raise
+    if not callables:
+        return []
+    return _DaemonTasks(callables).join(on_interrupt)
+
+
+def _prefetch_installed_and_version(ctx: ExecutionContext) -> dict[str, str]:
+    """Fetch installed extensions and (when enabled) VS Code version in parallel."""
+    if ctx.no_code_version_check:
+        return get_installed_extensions(ctx.code_binary)
+    version_probe = _DaemonTasks([lambda: ctx.vscode_version])
+    installed = get_installed_extensions(ctx.code_binary)
+    version_probe.join()
+    return installed
+
+
+class _ExecutionPlan(NamedTuple):
+    label: str
+    ctx: ExecutionContext
+    target: DownloadTarget
+    jobs: list[InstallJob]
+    auto_updating: set[str]
+    pre_failures: list[str]
+    unchecked: list[str]
+    error_verb: str
+
+
+def _installation_label(target: InstallationTarget, index: int) -> str:
+    return target.name or f"installation #{index + 1}"
+
+
+def _installation_prefix(label: str, labelled: bool) -> str:
+    """Prefix for worker output; with a single installation there is none."""
+    return f"[{Colors.BLUE}{label}{Colors.ENDC}] " if labelled else ""
+
+
+def _record_target_error(
+    err: BaseException, label: str, labelled: bool, failed_targets: list[str]
+) -> None:
+    """Note an installation whose fetch failed; with only one, re-raise it.
+
+    A single installation fails the way a command always has: main reports a
+    GalleryQueryError and a SystemExit keeps its code.
+    """
+    if not labelled:
+        raise err
+    if isinstance(err, GalleryQueryError):
+        print(f"{Colors.RED}Error ({label}): {err}{Colors.ENDC}", file=sys.stderr)
+    failed_targets.append(label)
+
+
+def _exit_if_failed(failed_targets: Sequence[str], labelled: bool) -> None:
+    if not failed_targets:
+        return
+    if labelled:
         print(
             f"\n{Colors.RED}✗ Failed for installation(s): {', '.join(failed_targets)}.{Colors.ENDC}",
             file=sys.stderr,
         )
-        sys.exit(1)
+    sys.exit(1)
 
 
-def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    targets = resolve_installations(args, config)
-    run_for_installations(targets, lambda cfg: _install_for_config(args, cfg))
+def _run_parallel_fetch(
+    targets: Sequence[InstallationTarget],
+    fn: Callable[[InstallationTarget], _T],
+    session: _GallerySession | None = None,
+) -> list[_T]:
+    """Run a Phase 1 discovery function across targets with clean Ctrl-C abort."""
+    labelled = len(targets) > 1
+    callables: list[Callable[[], _T]] = []
+    for idx, target in enumerate(targets):
+        prefix = _installation_prefix(_installation_label(target, idx), labelled)
+
+        def _task(t: InstallationTarget = target, p: str = prefix) -> _T:
+            with _scoped_log_prefix(p):
+                return fn(t)
+
+        callables.append(_task)
+
+    return _run_daemon_tasks(
+        callables,
+        on_interrupt=session.cancel if session is not None else None,
+    )
 
 
-def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    ctx = ExecutionContext(args, config)
+def _run_install_plans(plans: Sequence[_ExecutionPlan], labelled: bool) -> list[str]:
+    """Execute download/install plans across installations in parallel.
 
+    Returns the labels of installations that had any failure or unchecked
+    extensions. Discards every plan's private temp directory before returning.
+    """
+    coordinator = _DownloadCoordinator()
+    show_progress = False if len(plans) > 1 else None
+    cancel_event = threading.Event()
+    failed_by_label: dict[str, bool] = {
+        p.label: bool(p.pre_failures or p.unchecked) for p in plans
+    }
+
+    def run_one(plan: _ExecutionPlan) -> None:
+        prefix = _installation_prefix(plan.label, labelled)
+        ext_dir_lock = get_extensions_dir_lock(
+            plan.ctx.code_binary, plan.ctx.extensions_dir
+        )
+        failures = list(plan.pre_failures)
+        try:
+            failures += download_and_install(
+                plan.ctx.code_binary,
+                plan.jobs,
+                token=plan.ctx.token,
+                service_url=plan.ctx.service_url,
+                cleanup=plan.target.is_private_temp,
+                reuse_existing=plan.target.is_cache,
+                prefix=prefix,
+                show_progress=show_progress,
+                coordinator=coordinator,
+                cancel_event=cancel_event,
+                ext_dir_lock=ext_dir_lock,
+            )
+        finally:
+            # An exit or Ctrl-C mid-batch must not leak the private temp
+            # directory; `clean` is a backstop, not the plan.
+            discard_download_dir(plan.target.directory, plan.target.is_private_temp)
+
+        # An explicit version is a deliberate pin, so only the extensions that
+        # were auto-updating get that state back.
+        failed_set = set(failures)
+        restore_auto_update(
+            plan.ctx.code_binary,
+            [
+                job.display_id
+                for job in plan.jobs
+                if job.display_id.lower() in plan.auto_updating
+                and job.display_id not in failed_set
+            ],
+            plan.ctx.extensions_dir,
+            prefix=prefix,
+            ext_dir_lock=ext_dir_lock,
+        )
+        if failures:
+            console_print(
+                f"{prefix}{Colors.RED}✗ {len(failures)} of the {'requested' if plan.error_verb == 'install' else 'selected'} extension(s) failed to {plan.error_verb}.{Colors.ENDC}",
+                file=sys.stderr,
+            )
+            failed_by_label[plan.label] = True
+
+    def _cancel() -> None:
+        cancel_event.set()
+        coordinator.cancel()
+
+    try:
+        _run_daemon_tasks([partial(run_one, plan) for plan in plans], _cancel)
+    finally:
+        coordinator.cleanup_failed_cache_entries()
+    if cancel_event.is_set():
+        # A `code` child died of Ctrl-C without the main thread seeing it, and
+        # every queued job was dropped: abort rather than report a partial run.
+        raise KeyboardInterrupt
+    return [p.label for p in plans if failed_by_label[p.label]]
+
+
+def _parse_install_specs(
+    args: argparse.Namespace,
+) -> tuple[list[tuple[str, str | None]], list[str]]:
     target_specs = list(args.extensions or [])
     file_option = getattr(args, "file", None)
     if file_option:
@@ -3866,248 +4575,334 @@ def _install_for_config(args: argparse.Namespace, config: Mapping[str, object]) 
         print("No valid extensions specified for installation.", file=sys.stderr)
         sys.exit(1)
 
-    ext_ids = [t[0] for t in parsed_targets]
-    print(f"{Colors.BLUE}Querying extension gallery for installation...{Colors.ENDC}")
-    unchecked: list[str] = []
-    marketplace_data = query_marketplace_extensions(
-        ext_ids, service_url=ctx.service_url, token=ctx.token, failed_ids=unchecked
-    )
-    installed_exts = get_installed_extensions(ctx.code_binary)
+    return parsed_targets, failures
 
-    target = resolve_download_target(args, config, ctx.service_url)
-    download_dir_resolved, download_dir_is_temp = (
-        target.directory,
-        target.is_private_temp,
-    )
 
+def _build_install_jobs(
+    args: argparse.Namespace,
+    ctx: ExecutionContext,
+    parsed_targets: Sequence[tuple[str, str | None]],
+    marketplace_data: Mapping[str, ExtensionMetadata],
+    unchecked: Sequence[str],
+    installed_exts: Mapping[str, str],
+    download_dir_resolved: str,
+    initial_failures: Sequence[str],
+    *,
+    raise_on_interrupt: bool = False,
+) -> tuple[list[InstallJob], set[str], list[str]]:
     jobs: list[InstallJob] = []
     unpinned_candidate_ids: set[str] = set()
-    auto_updating: set[str] = set()
-    try:
-        for ext_id, req_ver in parsed_targets:
-            if ext_id in unchecked:
-                print(
-                    f"{Colors.RED}✗ Could not query extension gallery for '{ext_id}'.{Colors.ENDC}",
-                    file=sys.stderr,
-                )
-                failures.append(ext_id)
-                continue
-            ext_obj = marketplace_data.get(ext_id)
-            if not ext_obj:
-                print(
-                    f"{Colors.RED}✗ Extension '{ext_id}' not found on extension gallery.{Colors.ENDC}",
-                    file=sys.stderr,
-                )
-                failures.append(ext_id)
-                continue
-
-            ident = extension_identity(ext_obj)
-            full_id = ident.full_id
-
-            ext_cfg_val = ctx.extensions_config.get(full_id, {})
-            ext_cfg: Mapping[str, object] = (
-                ext_cfg_val if isinstance(ext_cfg_val, dict) else {}
+    failures: list[str] = list(initial_failures)
+    for ext_id, req_ver in parsed_targets:
+        if ext_id in unchecked:
+            print(
+                f"{Colors.RED}✗ Could not query extension gallery for '{ext_id}'.{Colors.ENDC}",
+                file=sys.stderr,
             )
-            eff_include_prerelease, eff_min_age, eff_min_age_str = (
-                effective_ext_options(
-                    ext_cfg,
-                    ctx.include_prerelease,
-                    ctx.min_release_age,
-                    ctx.min_release_age_str,
-                    # bool() rather than `is not None`: programmatic callers (the
-                    # search TUI, the test suite) pass False to mean "flag not
-                    # given", which `is not None` would read as an override.
-                    cli_include_prerelease_override=bool(
-                        getattr(args, "include_prerelease", None)
-                    ),
-                    cli_min_release_age_override=args.min_release_age is not None,
-                )
+            failures.append(ext_id)
+            continue
+        ext_obj = marketplace_data.get(ext_id)
+        if not ext_obj:
+            print(
+                f"{Colors.RED}✗ Extension '{ext_id}' not found on extension gallery.{Colors.ENDC}",
+                file=sys.stderr,
             )
+            failures.append(ext_id)
+            continue
 
-            # An explicitly requested version overrides the config's opinion about
-            # pre-releases and skipped versions, the same way it overrides the
-            # min-release-age gate below.
-            skipped_val = ext_cfg.get("skip_versions", [])
-            skipped_versions = (
-                []
-                if req_ver
-                else (skipped_val if isinstance(skipped_val, (list, tuple)) else [])
-            )
+        ident = extension_identity(ext_obj)
+        full_id = ident.full_id
 
-            compatible_versions = filter_versions(
-                ext_obj.get("versions", []),
-                ctx.target_platform,
-                vscode_version=ctx.vscode_version,
-                include_prerelease=eff_include_prerelease or bool(req_ver),
-                skip_versions=skipped_versions,
-                required_version=req_ver,
-            )
+        ext_cfg_val = ctx.extensions_config.get(full_id, {})
+        ext_cfg: Mapping[str, object] = (
+            ext_cfg_val if isinstance(ext_cfg_val, dict) else {}
+        )
+        eff_include_prerelease, eff_min_age, eff_min_age_str = effective_ext_options(
+            ext_cfg,
+            ctx.include_prerelease,
+            ctx.min_release_age,
+            ctx.min_release_age_str,
+            # bool() rather than `is not None`: programmatic callers (the
+            # search TUI, the test suite) pass False to mean "flag not
+            # given", which `is not None` would read as an override.
+            cli_include_prerelease_override=bool(
+                getattr(args, "include_prerelease", None)
+            ),
+            cli_min_release_age_override=args.min_release_age is not None,
+        )
 
-            if not compatible_versions:
-                if req_ver:
-                    print(
-                        f"{Colors.RED}✗ Version '{req_ver}' for '{full_id}' not found or incompatible with host platform/VS Code.{Colors.ENDC}",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        f"{Colors.RED}✗ No compatible version of '{full_id}' found.{Colors.ENDC}",
-                        file=sys.stderr,
-                    )
-                failures.append(full_id)
-                continue
+        # An explicitly requested version overrides the config's opinion about
+        # pre-releases and skipped versions, the same way it overrides the
+        # min-release-age gate below.
+        skipped_val = ext_cfg.get("skip_versions", [])
+        skipped_versions = (
+            []
+            if req_ver
+            else (skipped_val if isinstance(skipped_val, (list, tuple)) else [])
+        )
 
-            latest_ver_obj = compatible_versions[0]
-            eligible_ver_obj = first_eligible_version(compatible_versions, eff_min_age)
+        compatible_versions = filter_versions(
+            ext_obj.get("versions", []),
+            ctx.target_platform,
+            vscode_version=ctx.vscode_version,
+            include_prerelease=eff_include_prerelease or bool(req_ver),
+            skip_versions=skipped_versions,
+            required_version=req_ver,
+        )
 
+        if not compatible_versions:
             if req_ver:
-                target_ver_obj = compatible_versions[0]
-                is_too_fresh = not released_long_enough(target_ver_obj, eff_min_age)
-
-                if is_too_fresh:
-                    print(
-                        f"{Colors.YELLOW}Warning: Requested version '{req_ver}' of '{full_id}' was released less than {eff_min_age} ago.{Colors.ENDC}"
-                    )
-                    if not ctx.yes:
-                        if not sys.stdin.isatty():
-                            # Nobody to ask, so the age gate stands: that is a
-                            # failure for whoever scripted the install.
-                            print(
-                                f"Skipping installation of '{full_id}@{req_ver}'.",
-                                file=sys.stderr,
-                            )
-                            failures.append(full_id)
-                            continue
-                        if not prompt_yes_no(
-                            f"Do you want to install '{full_id}@{req_ver}' despite minimum release age policy?"
-                        ):
-                            print(f"Skipping installation of '{full_id}@{req_ver}'.")
-                            continue
-                    else:
-                        print(
-                            f"Installing '{full_id}@{req_ver}' due to explicit version parameter."
-                        )
-                selected_ver_obj = target_ver_obj
+                print(
+                    f"{Colors.RED}✗ Version '{req_ver}' for '{full_id}' not found or incompatible with host platform/VS Code.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
             else:
-                if eligible_ver_obj:
-                    selected_ver_obj = eligible_ver_obj
-                    if eligible_ver_obj != latest_ver_obj:
+                print(
+                    f"{Colors.RED}✗ No compatible version of '{full_id}' found.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+            failures.append(full_id)
+            continue
+
+        latest_ver_obj = compatible_versions[0]
+        eligible_ver_obj = first_eligible_version(compatible_versions, eff_min_age)
+
+        if req_ver:
+            target_ver_obj = compatible_versions[0]
+            is_too_fresh = not released_long_enough(target_ver_obj, eff_min_age)
+
+            if is_too_fresh:
+                print(
+                    f"{Colors.YELLOW}Warning: Requested version '{req_ver}' of '{full_id}' was released less than {eff_min_age} ago.{Colors.ENDC}"
+                )
+                if not ctx.yes:
+                    if not sys.stdin.isatty():
+                        # Nobody to ask, so the age gate stands: that is a
+                        # failure for whoever scripted the install.
                         print(
-                            f"{Colors.YELLOW}Notice: Latest version '{latest_ver_obj['version']}' of '{full_id}' is held back by minimum release age policy ({eff_min_age_str}). Installing latest eligible version '{eligible_ver_obj['version']}'.{Colors.ENDC}"
-                        )
-                else:
-                    latest_ver_str = latest_ver_obj["version"]
-                    print(
-                        f"{Colors.YELLOW}Warning: Latest version '{latest_ver_str}' of '{full_id}' is held back by minimum release age policy, and no older compatible release was found.{Colors.ENDC}"
-                    )
-                    if not ctx.yes and sys.stdin.isatty():
-                        if prompt_yes_no(
-                            f"Install held-back version '{latest_ver_str}' anyway?"
-                        ):
-                            selected_ver_obj = latest_ver_obj
-                        else:
-                            print(f"Skipping '{full_id}'.")
-                            continue
-                    else:
-                        print(
-                            f"{Colors.RED}Skipping '{full_id}' (held back by release age requirement). Use --min-release-age 0 to override.{Colors.ENDC}",
+                            f"Skipping installation of '{full_id}@{req_ver}'.",
                             file=sys.stderr,
                         )
                         failures.append(full_id)
                         continue
-
-            target_version = selected_ver_obj["version"]
-            installed_ver = installed_exts.get(full_id)
-            force = getattr(args, "force", False)
-
-            if installed_ver and not force:
-                parsed_installed = parse_version(installed_ver)
-                parsed_target = parse_version(target_version)
-                # A pinned version that is already there needs no download
-                # either; --force still re-installs it.
-                if parsed_installed == parsed_target:
-                    reason = "requested" if req_ver else "latest eligible"
+                    if not prompt_yes_no(
+                        f"Do you want to install '{full_id}@{req_ver}' despite minimum release age policy?",
+                        raise_on_interrupt=raise_on_interrupt,
+                    ):
+                        print(f"Skipping installation of '{full_id}@{req_ver}'.")
+                        continue
+                else:
                     print(
-                        f"  {Colors.GREEN}✓ Extension '{full_id}' is already installed at version v{installed_ver} ({reason} version). Skipping.{Colors.ENDC}"
+                        f"Installing '{full_id}@{req_ver}' due to explicit version parameter."
                     )
-                    continue
-                # An older pinned version is a deliberate downgrade.
-                elif not req_ver and parsed_installed > parsed_target:
+            selected_ver_obj = target_ver_obj
+        else:
+            if eligible_ver_obj:
+                selected_ver_obj = eligible_ver_obj
+                if eligible_ver_obj != latest_ver_obj:
                     print(
-                        f"  {Colors.GREEN}✓ Extension '{full_id}' is already installed at newer version v{installed_ver} (eligible version is v{target_version}). Skipping.{Colors.ENDC}"
+                        f"{Colors.YELLOW}Notice: Latest version '{latest_ver_obj['version']}' of '{full_id}' is held back by minimum release age policy ({eff_min_age_str}). Installing latest eligible version '{eligible_ver_obj['version']}'.{Colors.ENDC}"
                     )
+            else:
+                latest_ver_str = latest_ver_obj["version"]
+                print(
+                    f"{Colors.YELLOW}Warning: Latest version '{latest_ver_str}' of '{full_id}' is held back by minimum release age policy, and no older compatible release was found.{Colors.ENDC}"
+                )
+                if not ctx.yes and sys.stdin.isatty():
+                    if prompt_yes_no(
+                        f"Install held-back version '{latest_ver_str}' anyway?",
+                        raise_on_interrupt=raise_on_interrupt,
+                    ):
+                        selected_ver_obj = latest_ver_obj
+                    else:
+                        print(f"Skipping '{full_id}'.")
+                        continue
+                else:
+                    print(
+                        f"{Colors.RED}Skipping '{full_id}' (held back by release age requirement). Use --min-release-age 0 to override.{Colors.ENDC}",
+                        file=sys.stderr,
+                    )
+                    failures.append(full_id)
                     continue
 
-            target_plat = selected_ver_obj.get("targetPlatform") or "universal"
-            url = get_vsix_download_url(
-                selected_ver_obj,
-                ident.publisher,
-                ident.name,
-                target_version,
-                target_plat,
-                ctx.service_url,
-            )
-            filename = vsix_filename(
-                ident.publisher, ident.name, target_version, target_plat
-            )
-            filepath = os.path.join(download_dir_resolved, filename)
+        target_version = selected_ver_obj["version"]
+        installed_ver = installed_exts.get(full_id)
+        force = getattr(args, "force", False)
 
-            # Downgrading to an older version needs --force, just like a
-            # re-install of the same version does.
-            if not req_ver:
-                unpinned_candidate_ids.add(full_id)
-            jobs.append(
-                InstallJob(
-                    display_id=full_id,
-                    version=target_version,
-                    platform=target_plat,
-                    url=url,
-                    filepath=filepath,
-                    force=force
-                    or bool(
-                        installed_ver
-                        and parse_version(installed_ver) > parse_version(target_version)
-                    ),
+        if installed_ver and not force:
+            parsed_installed = parse_version(installed_ver)
+            parsed_target = parse_version(target_version)
+            # A pinned version that is already there needs no download
+            # either; --force still re-installs it.
+            if parsed_installed == parsed_target:
+                reason = "requested" if req_ver else "latest eligible"
+                print(
+                    f"  {Colors.GREEN}✓ Extension '{full_id}' is already installed at version v{installed_ver} ({reason} version). Skipping.{Colors.ENDC}"
+                )
+                continue
+            # An older pinned version is a deliberate downgrade.
+            elif not req_ver and parsed_installed > parsed_target:
+                print(
+                    f"  {Colors.GREEN}✓ Extension '{full_id}' is already installed at newer version v{installed_ver} (eligible version is v{target_version}). Skipping.{Colors.ENDC}"
+                )
+                continue
+
+        target_plat = selected_ver_obj.get("targetPlatform") or "universal"
+        url = get_vsix_download_url(
+            selected_ver_obj,
+            ident.publisher,
+            ident.name,
+            target_version,
+            target_plat,
+            ctx.service_url,
+        )
+        filename = vsix_filename(
+            ident.publisher, ident.name, target_version, target_plat
+        )
+        filepath = os.path.join(download_dir_resolved, filename)
+
+        # Downgrading to an older version needs --force, just like a
+        # re-install of the same version does.
+        if not req_ver:
+            unpinned_candidate_ids.add(full_id)
+        jobs.append(
+            InstallJob(
+                display_id=full_id,
+                version=target_version,
+                platform=target_plat,
+                url=url,
+                filepath=filepath,
+                force=force
+                or bool(
+                    installed_ver
+                    and parse_version(installed_ver) > parse_version(target_version)
+                ),
+            )
+        )
+    return jobs, unpinned_candidate_ids, failures
+
+
+def handle_install(args: argparse.Namespace, config: Mapping[str, object]) -> None:
+    targets = resolve_installations(args, config)
+    labelled = len(targets) > 1
+    parsed_targets, initial_failures = _parse_install_specs(args)
+    ext_ids = [t[0] for t in parsed_targets]
+    print(f"{Colors.BLUE}Querying extension gallery for installation...{Colors.ENDC}")
+
+    def fetch_target(
+        target: InstallationTarget,
+    ) -> tuple[
+        ExecutionContext,
+        dict[str, ExtensionMetadata],
+        list[str],
+        dict[str, str],
+        BaseException | None,
+    ]:
+        ctx = ExecutionContext(args, target.config)
+        unchecked: list[str] = []
+        try:
+            probes: list[Callable[[], object]] = [
+                partial(get_installed_extensions, ctx.code_binary)
+            ]
+            if not ctx.no_code_version_check:
+                probes.append(lambda: ctx.vscode_version)
+            local = _DaemonTasks(probes)
+            # The gallery query stays on this thread: with one installation it
+            # is the main thread, so Ctrl-C cuts its retries short at once.
+            gallery = query_marketplace_extensions(
+                ext_ids,
+                service_url=ctx.service_url,
+                token=ctx.token,
+                failed_ids=unchecked,
+            )
+            installed = cast(dict[str, str], local.join()[0])
+            return ctx, gallery, unchecked, installed, None
+        except (GalleryQueryError, SystemExit) as e:
+            if isinstance(e, SystemExit) and e.code in (0, None):
+                raise
+            return ctx, {}, unchecked, {}, e
+
+    with _gallery_session() as session:
+        fetched = _run_parallel_fetch(targets, fetch_target, session=session)
+
+    failed_targets: list[str] = []
+    plans: list[_ExecutionPlan] = []
+    created_targets: list[DownloadTarget] = []
+    try:
+        for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
+            print_installation_header(target, idx, len(targets))
+            label = _installation_label(target, idx)
+            ctx, marketplace_data, unchecked, installed_exts, err = result
+            if err is not None:
+                _record_target_error(err, label, labelled, failed_targets)
+                continue
+            try:
+                dl_target = resolve_download_target(
+                    args, target.config, ctx.service_url
+                )
+                created_targets.append(dl_target)
+                # Ctrl-C at a prompt aborts the whole run rather than skipping
+                # one extension.
+                jobs, unpinned_candidate_ids, failures = _build_install_jobs(
+                    args,
+                    ctx,
+                    parsed_targets,
+                    marketplace_data,
+                    unchecked,
+                    installed_exts,
+                    dl_target.directory,
+                    initial_failures,
+                    raise_on_interrupt=True,
+                )
+                auto_updating = auto_updating_extensions(
+                    ctx.code_binary, sorted(unpinned_candidate_ids), ctx.extensions_dir
+                )
+            except SystemExit as e:
+                if e.code in (0, None) or not labelled:
+                    raise
+                failed_targets.append(label)
+                continue
+            if not jobs:
+                if failures:
+                    print(
+                        f"{Colors.RED}✗ {len(failures)} of the requested extension(s) failed to install.{Colors.ENDC}",
+                        file=sys.stderr,
+                    )
+                    failed_targets.append(label)
+                continue
+            plans.append(
+                _ExecutionPlan(
+                    label=label,
+                    ctx=ctx,
+                    target=dl_target,
+                    jobs=jobs,
+                    auto_updating=auto_updating,
+                    pre_failures=failures,
+                    unchecked=[],
+                    error_verb="install",
                 )
             )
+        _discard_unplanned_targets(created_targets, plans)
+    except BaseException:
+        for dl_target in created_targets:
+            discard_download_dir(dl_target.directory, dl_target.is_private_temp)
+        raise
 
-        # An explicit version is a deliberate pin, so only the other installs
-        # get their auto-update state back afterwards.
-        auto_updating = auto_updating_extensions(
-            ctx.code_binary, sorted(unpinned_candidate_ids), ctx.extensions_dir
-        )
-        # Every prompt above is answered before the first download starts, so
-        # the installer thread never prints over a question.
-        failures += download_and_install(
-            ctx.code_binary,
-            jobs,
-            token=ctx.token,
-            service_url=ctx.service_url,
-            cleanup=download_dir_is_temp,
-            reuse_existing=target.is_cache,
-        )
-    finally:
-        # An exit or Ctrl-C mid-batch must not leak the private temp directory;
-        discard_download_dir(download_dir_resolved, download_dir_is_temp)
+    # Every prompt above is answered before the first download starts, so no
+    # installer thread prints over a question.
+    for label in _run_install_plans(plans, labelled):
+        if label not in failed_targets:
+            failed_targets.append(label)
+    _exit_if_failed(failed_targets, labelled)
 
-    failed_set = set(failures)
-    restore_auto_update(
-        ctx.code_binary,
-        [
-            job.display_id
-            for job in jobs
-            if job.display_id.lower() in auto_updating
-            and job.display_id not in failed_set
-        ],
-        ctx.extensions_dir,
-    )
 
-    if failures:
-        print(
-            f"{Colors.RED}✗ {len(failures)} of the requested extension(s) failed to install.{Colors.ENDC}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+def _discard_unplanned_targets(
+    created_targets: Sequence[DownloadTarget], plans: Sequence[_ExecutionPlan]
+) -> None:
+    """Discard download directories of installations with nothing to download."""
+    for dl_target in created_targets:
+        if all(plan.target is not dl_target for plan in plans):
+            discard_download_dir(dl_target.directory, dl_target.is_private_temp)
 
 
 def check_updates(
@@ -4359,7 +5154,9 @@ def run_list_picker(
                 return key, selected, cursor_idx, top
             # None means stdin gave EOF (terminal went away); treat it as cancel
             # rather than looping on a dead descriptor.
-            if key is None or key in ("ctrl+c", "esc", "q", "Q"):
+            if key == "ctrl+c":
+                raise KeyboardInterrupt
+            if key is None or key in ("esc", "q", "Q"):
                 return "quit", selected, cursor_idx, top
             elif key == "up":
                 cursor_idx = (cursor_idx - 1) % count
@@ -4380,7 +5177,9 @@ def run_list_picker(
 
 
 def select_updates(
-    updates: list[UpdateInfo], action_label: str = "Install"
+    updates: list[UpdateInfo],
+    action_label: str = "Install",
+    allow_skip: bool = False,
 ) -> list[UpdateInfo]:
     if not HAS_TTY or not sys.stdin.isatty() or not sys.stdout.isatty():
         return updates
@@ -4422,28 +5221,27 @@ def select_updates(
         )
 
     eligible_mask = [bool(u["eligible"]) for u in updates]
-    selected: list[bool] = []
-    try:
-        action, selected, _cursor, _top = run_list_picker(
-            n,
-            layout,
-            header,
-            row,
-            [
-                ("Space", "Toggle", Colors.CYAN),
-                ("a", "Toggle All", Colors.CYAN),
-                ("\u2191/\u2193", "Move", Colors.CYAN),
-                ("Enter", action_label, Colors.GREEN),
-                ("q/Esc", "Exit", Colors.RED),
-            ],
-            "update",
-            selected=list(eligible_mask),
-            toggle_all=lambda: list(eligible_mask),
-        )
-    except KeyboardInterrupt:
-        action = "quit"
+    # Ctrl-C propagates and aborts the run; only q/Esc quits or skips.
+    action, selected, _cursor, _top = run_list_picker(
+        n,
+        layout,
+        header,
+        row,
+        [
+            ("Space", "Toggle", Colors.CYAN),
+            ("a", "Toggle All", Colors.CYAN),
+            ("\u2191/\u2193", "Move", Colors.CYAN),
+            ("Enter", action_label, Colors.GREEN),
+            ("q/Esc", "Skip" if allow_skip else "Exit", Colors.RED),
+        ],
+        "update",
+        selected=list(eligible_mask),
+        toggle_all=lambda: list(eligible_mask),
+    )
 
     if action == "quit":
+        if allow_skip:
+            return []
         print("Selection cancelled.")
         sys.exit(0)
 
@@ -4464,6 +5262,7 @@ def resolve_installed_targets(
     specs: Sequence[str],
     installed_exts: Mapping[str, str],
     exact_name: bool = False,
+    notices: list[tuple[str, bool]] | None = None,
 ) -> dict[str, str]:
     """Resolve user-supplied specs to a subset of installed extensions.
 
@@ -4475,6 +5274,13 @@ def resolve_installed_targets(
     extension. Returns a dict of the matched installed extensions; unresolved
     or ambiguous specs are reported and skipped.
     """
+
+    def _emit(msg: str, is_stderr: bool = False) -> None:
+        if notices is not None:
+            notices.append((msg, is_stderr))
+        else:
+            print(msg, file=sys.stderr if is_stderr else sys.stdout)
+
     resolved: dict[str, str] = {}
     for spec in specs:
         s = spec.strip().lower()
@@ -4501,205 +5307,250 @@ def resolve_installed_targets(
                     matches = exact_name_hit
         if len(matches) == 1:
             match = matches[0]
-            print(
+            _emit(
                 f"{Colors.YELLOW}Notice: '{spec}' is not a full extension ID. Resolving to installed match '{match}'.{Colors.ENDC}"
             )
             resolved[match] = installed_exts[match]
         elif len(matches) > 1:
-            print(
+            _emit(
                 f"{Colors.YELLOW}Notice: '{spec}' matches multiple installed extensions; be more specific:{Colors.ENDC}"
             )
             for m in matches:
-                print(f"    {m}")
+                _emit(f"    {m}")
         else:
-            print(
+            _emit(
                 f"{Colors.RED}✗ '{spec}' is not installed; skipping.{Colors.ENDC}",
-                file=sys.stderr,
+                is_stderr=True,
             )
     return resolved
 
 
-def _run_update_for_config(
-    args: argparse.Namespace, config: Mapping[str, object]
-) -> None:
-    unchecked: list[str] = []
-    update_extensions(args, config, unchecked)
-    # The extensions that could be checked were updated; the rest still make
-    # the run a failure.
-    if unchecked:
-        sys.exit(1)
-
-
 def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     targets = resolve_installations(args, config)
-    run_for_installations(targets, lambda cfg: _run_update_for_config(args, cfg))
-
-
-def update_extensions(
-    args: argparse.Namespace, config: Mapping[str, object], unchecked: list[str]
-) -> None:
-    ctx = ExecutionContext(args, config)
+    labelled = len(targets) > 1
     dry_run = bool(getattr(args, "dry_run", None))
+    target_specs = list(getattr(args, "extensions", None) or [])
+    cli_min_release_age_override = args.min_release_age is not None
+
+    def fetch_target(
+        target: InstallationTarget,
+    ) -> tuple[
+        ExecutionContext,
+        bool,
+        dict[str, str],
+        list[UpdateInfo],
+        list[str],
+        list[tuple[str, bool]],
+        BaseException | None,
+    ]:
+        ctx = ExecutionContext(args, target.config)
+        unchecked: list[str] = []
+        target_notices: list[tuple[str, bool]] = []
+        try:
+            installed_exts = _prefetch_installed_and_version(ctx)
+            had_installed = bool(installed_exts)
+            if not had_installed:
+                return ctx, False, {}, [], unchecked, target_notices, None
+            if target_specs:
+                installed_exts = resolve_installed_targets(
+                    target_specs, installed_exts, notices=target_notices
+                )
+                if not installed_exts:
+                    return ctx, True, {}, [], unchecked, target_notices, None
+            updates = check_updates(
+                installed_exts,
+                ctx.target_platform,
+                vscode_version=ctx.vscode_version,
+                include_prerelease=ctx.include_prerelease,
+                min_release_age=ctx.min_release_age,
+                extensions_config=ctx.extensions_config,
+                cli_include_prerelease_override=bool(
+                    getattr(args, "include_prerelease", None)
+                ),
+                cli_min_release_age_override=cli_min_release_age_override,
+                service_url=ctx.service_url,
+                token=ctx.token,
+                unchecked=unchecked,
+            )
+            return ctx, True, installed_exts, updates, unchecked, target_notices, None
+        except (GalleryQueryError, SystemExit) as e:
+            if isinstance(e, SystemExit) and e.code in (0, None):
+                raise
+            return ctx, False, {}, [], unchecked, target_notices, e
 
     print(f"{Colors.BLUE}Fetching installed VS Code extensions...{Colors.ENDC}")
-    installed_exts = get_installed_extensions(ctx.code_binary)
-    if not installed_exts:
-        print("No extensions found installed.")
-        return
+    with _gallery_session() as session:
+        fetched = _run_parallel_fetch(targets, fetch_target, session=session)
 
-    target_specs = list(getattr(args, "extensions", None) or [])
-    if target_specs:
-        installed_exts = resolve_installed_targets(target_specs, installed_exts)
-        if not installed_exts:
-            print("No matching installed extensions to update.")
-            return
-        print(f"Checking {len(installed_exts)} selected extension(s) for updates.")
-    else:
-        print(f"Found {len(installed_exts)} extensions installed.")
-    print(
-        f"{Colors.BLUE}Checking updates (including pre-releases: {ctx.include_prerelease})...{Colors.ENDC}"
-    )
-
-    cli_min_release_age_override = args.min_release_age is not None
-    updates = check_updates(
-        installed_exts,
-        ctx.target_platform,
-        vscode_version=ctx.vscode_version,
-        include_prerelease=ctx.include_prerelease,
-        min_release_age=ctx.min_release_age,
-        extensions_config=ctx.extensions_config,
-        cli_include_prerelease_override=bool(getattr(args, "include_prerelease", None)),
-        cli_min_release_age_override=cli_min_release_age_override,
-        service_url=ctx.service_url,
-        token=ctx.token,
-        unchecked=unchecked,
-    )
-
-    print()
-    if unchecked:
-        report_unchecked(unchecked)
-    if not updates:
-        if unchecked:
-            print("No updates for the extensions that could be checked.")
-        else:
-            print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
-        return
-
-    if ctx.yes:
-        print(f"{Colors.GREEN}{Colors.BOLD}Updates available:{Colors.ENDC}")
-        print_updates_table(updates)
-        print()
-        eligible_updates = [u for u in updates if u["eligible"]]
-        if not eligible_updates:
-            print(
-                f"{Colors.YELLOW}All available updates are held back by minimum release age policy; nothing to install.{Colors.ENDC}"
-            )
-            return
-        selected_updates = eligible_updates
-    elif HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
-        selected_updates = select_updates(
-            updates, action_label="Dry Run" if dry_run else "Install"
-        )
-        if not selected_updates:
-            print(
-                "No updates selected for dry run."
-                if dry_run
-                else "No updates selected for installation."
-            )
-            return
-    else:
-        print(f"{Colors.GREEN}{Colors.BOLD}Updates available:{Colors.ENDC}")
-        print_updates_table(updates)
-        selected_updates = [u for u in updates if u["eligible"]]
-        # Without a terminal there is nobody to confirm the selection, so stop at
-        # the report rather than installing everything unattended. A dry run
-        # changes nothing, so it can still list what an install would pick up.
-        if not dry_run:
-            print(
-                f"\n{Colors.YELLOW}Not a terminal: no updates were installed. "
-                f"Re-run with -y to install them.{Colors.ENDC}"
-            )
-            return
-
-    if dry_run:
-        print()
-        print(
-            f"{Colors.YELLOW}{Colors.BOLD}[Dry-run] Would update {len(selected_updates)} extension(s):{Colors.ENDC}"
-        )
-        for update in selected_updates:
-            version = eligible_update_version(update)
-            platform = update["eligible_platform"]
-            print(
-                f"  {Colors.CYAN}{update['id']}{Colors.ENDC}: {Colors.YELLOW}{update['installed']}{Colors.ENDC} -> {Colors.GREEN}{version}{Colors.ENDC} ({platform})"
-            )
-            print(f"    Download URL: {resolve_update_url(update, ctx.service_url)}")
-        print(
-            f"\n{Colors.YELLOW}[Dry-run] No extensions were downloaded or installed.{Colors.ENDC}"
-        )
-        return
-
-    target = resolve_download_target(args, config, ctx.service_url)
-    download_dir_resolved, download_dir_is_temp = (
-        target.directory,
-        target.is_private_temp,
-    )
-
+    failed_targets: list[str] = []
+    plans: list[_ExecutionPlan] = []
+    created_targets: list[DownloadTarget] = []
     try:
-        jobs: list[InstallJob] = []
-        for update in selected_updates:
-            version = eligible_update_version(update)
-            platform = update["eligible_platform"]
-            jobs.append(
-                InstallJob(
-                    display_id=update["id"],
-                    version=version,
-                    platform=platform,
-                    url=resolve_update_url(update, ctx.service_url),
-                    filepath=os.path.join(
-                        download_dir_resolved,
-                        vsix_filename(
-                            update["publisher"], update["name"], version, platform
-                        ),
-                    ),
+        for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
+            print_installation_header(target, idx, len(targets))
+            label = _installation_label(target, idx)
+            (
+                ctx,
+                had_installed,
+                installed_exts,
+                updates,
+                unchecked,
+                target_notices,
+                err,
+            ) = result
+            for msg, is_stderr in target_notices:
+                print(msg, file=sys.stderr if is_stderr else sys.stdout)
+            if err is not None:
+                _record_target_error(err, label, labelled, failed_targets)
+                continue
+            if not had_installed:
+                print("No extensions found installed.")
+                continue
+            if not installed_exts:
+                print("No matching installed extensions to update.")
+                continue
+            if target_specs:
+                print(
+                    f"Checking {len(installed_exts)} selected extension(s) for updates."
+                )
+            else:
+                print(f"Found {len(installed_exts)} extensions installed.")
+            print(
+                f"{Colors.BLUE}Checked updates (including pre-releases: {ctx.include_prerelease}).{Colors.ENDC}"
+            )
+            print()
+            if unchecked:
+                report_unchecked(unchecked)
+                failed_targets.append(label)
+            if not updates:
+                if unchecked:
+                    print("No updates for the extensions that could be checked.")
+                else:
+                    print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
+                continue
+
+            if ctx.yes:
+                print(f"{Colors.GREEN}{Colors.BOLD}Updates available:{Colors.ENDC}")
+                print_updates_table(updates)
+                print()
+                eligible_updates = [u for u in updates if u["eligible"]]
+                if not eligible_updates:
+                    print(
+                        f"{Colors.YELLOW}All available updates are held back by minimum release age policy; nothing to install.{Colors.ENDC}"
+                    )
+                    continue
+                selected_updates = eligible_updates
+            elif HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
+                selected_updates = select_updates(
+                    updates,
+                    action_label="Dry Run" if dry_run else "Install",
+                    allow_skip=labelled,
+                )
+                if not selected_updates:
+                    print(
+                        "No updates selected for dry run."
+                        if dry_run
+                        else "No updates selected for installation."
+                    )
+                    continue
+            else:
+                print(f"{Colors.GREEN}{Colors.BOLD}Updates available:{Colors.ENDC}")
+                print_updates_table(updates)
+                selected_updates = [u for u in updates if u["eligible"]]
+                # Without a terminal there is nobody to confirm the selection,
+                # so stop at the report rather than installing everything
+                # unattended. A dry run changes nothing, so it can still list
+                # what an install would pick up.
+                if not dry_run:
+                    print(
+                        f"\n{Colors.YELLOW}Not a terminal: no updates were installed. "
+                        f"Re-run with -y to install them.{Colors.ENDC}"
+                    )
+                    continue
+
+            if dry_run:
+                print()
+                print(
+                    f"{Colors.YELLOW}{Colors.BOLD}[Dry-run] Would update {len(selected_updates)} extension(s):{Colors.ENDC}"
+                )
+                for update in selected_updates:
+                    version = eligible_update_version(update)
+                    platform_str = update["eligible_platform"]
+                    print(
+                        f"  {Colors.CYAN}{update['id']}{Colors.ENDC}: {Colors.YELLOW}{update['installed']}{Colors.ENDC} -> {Colors.GREEN}{version}{Colors.ENDC} ({platform_str})"
+                    )
+                    print(
+                        f"    Download URL: {resolve_update_url(update, ctx.service_url)}"
+                    )
+                print(
+                    f"\n{Colors.YELLOW}[Dry-run] No extensions were downloaded or installed.{Colors.ENDC}"
+                )
+                continue
+
+            try:
+                dl_target = resolve_download_target(
+                    args, target.config, ctx.service_url
+                )
+                created_targets.append(dl_target)
+                jobs: list[InstallJob] = []
+                for update in selected_updates:
+                    version = eligible_update_version(update)
+                    platform_str = update["eligible_platform"]
+                    jobs.append(
+                        InstallJob(
+                            display_id=update["id"],
+                            version=version,
+                            platform=platform_str,
+                            url=resolve_update_url(update, ctx.service_url),
+                            filepath=os.path.join(
+                                dl_target.directory,
+                                vsix_filename(
+                                    update["publisher"],
+                                    update["name"],
+                                    version,
+                                    platform_str,
+                                ),
+                            ),
+                        )
+                    )
+
+                auto_updating = auto_updating_extensions(
+                    ctx.code_binary,
+                    [job.display_id for job in jobs],
+                    ctx.extensions_dir,
+                )
+            except SystemExit as e:
+                if e.code in (0, None) or not labelled:
+                    raise
+                failed_targets.append(label)
+                continue
+            plans.append(
+                _ExecutionPlan(
+                    label=label,
+                    ctx=ctx,
+                    target=dl_target,
+                    jobs=jobs,
+                    auto_updating=auto_updating,
+                    pre_failures=[],
+                    unchecked=unchecked,
+                    error_verb="update",
                 )
             )
+        _discard_unplanned_targets(created_targets, plans)
+    except BaseException:
+        for dl_target in created_targets:
+            discard_download_dir(dl_target.directory, dl_target.is_private_temp)
+        raise
 
-        auto_updating = auto_updating_extensions(
-            ctx.code_binary, [job.display_id for job in jobs], ctx.extensions_dir
-        )
-        failures = download_and_install(
-            ctx.code_binary,
-            jobs,
-            token=ctx.token,
-            service_url=ctx.service_url,
-            cleanup=download_dir_is_temp,
-            reuse_existing=target.is_cache,
-        )
-    finally:
-        # same as install: `clean` is a backstop, not the plan.
-        discard_download_dir(download_dir_resolved, download_dir_is_temp)
-
-    failed_set = set(failures)
-    restore_auto_update(
-        ctx.code_binary,
-        [
-            job.display_id
-            for job in jobs
-            if job.display_id.lower() in auto_updating
-            and job.display_id not in failed_set
-        ],
-        ctx.extensions_dir,
-    )
-
-    if failures:
-        print(
-            f"{Colors.RED}✗ {len(failures)} of the selected extension(s) failed to update.{Colors.ENDC}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    for label in _run_install_plans(plans, labelled):
+        if label not in failed_targets:
+            failed_targets.append(label)
+    _exit_if_failed(failed_targets, labelled)
 
 
-def select_removals(installed_exts: Mapping[str, str]) -> list[str]:
+def select_removals(
+    installed_exts: Mapping[str, str], allow_skip: bool = False
+) -> list[str]:
     if not HAS_TTY or not sys.stdin.isatty() or not sys.stdout.isatty():
         return []
 
@@ -4730,26 +5581,25 @@ def select_removals(installed_exts: Mapping[str, str]) -> list[str]:
             f"{Colors.YELLOW}{fit_column(ver, W_VER)}{Colors.ENDC}"
         )
 
-    selected: list[bool] = []
-    try:
-        action, selected, _cursor, _top = run_list_picker(
-            n,
-            layout,
-            header,
-            row,
-            [
-                ("Space", "Toggle", Colors.CYAN),
-                ("a", "Toggle All", Colors.CYAN),
-                ("\u2191/\u2193", "Move", Colors.CYAN),
-                ("Enter", "Uninstall", Colors.RED),
-                ("q/Esc", "Exit", Colors.YELLOW),
-            ],
-            "extension",
-        )
-    except KeyboardInterrupt:
-        action = "quit"
+    # Ctrl-C propagates and aborts the run; only q/Esc quits or skips.
+    action, selected, _cursor, _top = run_list_picker(
+        n,
+        layout,
+        header,
+        row,
+        [
+            ("Space", "Toggle", Colors.CYAN),
+            ("a", "Toggle All", Colors.CYAN),
+            ("\u2191/\u2193", "Move", Colors.CYAN),
+            ("Enter", "Uninstall", Colors.RED),
+            ("q/Esc", "Skip" if allow_skip else "Exit", Colors.YELLOW),
+        ],
+        "extension",
+    )
 
     if action == "quit":
+        if allow_skip:
+            return []
         print("Removal selection cancelled.")
         sys.exit(0)
 
@@ -4758,99 +5608,143 @@ def select_removals(installed_exts: Mapping[str, str]) -> list[str]:
 
 def handle_remove(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     targets = resolve_installations(args, config)
-    run_for_installations(targets, lambda cfg: _remove_for_config(args, cfg))
+    labelled = len(targets) > 1
 
-
-def _remove_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    ctx = ExecutionContext(args, config)
-
-    installed_exts = get_installed_extensions(ctx.code_binary)
-    if not installed_exts:
-        print("No extensions found installed.")
-        return
-
-    targets = []
-    if args.extensions:
-        # Resolve partial names to exact extension IDs so 'remove python' can
-        # target ms-python.python. Unlike 'update'/'info' the match must equal
-        # the extension name, not merely appear inside the ID: removing the
-        # wrong extension is not recoverable. Unknown or ambiguous specs are
-        # reported as a side effect; a full ID and a partial name that
-        # resolves to it collapse onto one dict key.
-        targets = list(
-            resolve_installed_targets(args.extensions, installed_exts, exact_name=True)
-        )
-        if not targets:
-            print("No matching installed extensions to remove.")
-            return
-    else:
-        if HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
-            targets = select_removals(installed_exts)
-            if not targets:
-                print("No extensions selected for removal.")
-                return
-        else:
-            print(
-                f"{Colors.RED}Error: Standard input is non-interactive. Please specify extension ID(s) to remove.{Colors.ENDC}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
-    print(f"\n{Colors.RED}{Colors.BOLD}Extensions to remove:{Colors.ENDC}")
-    for t in targets:
-        print(f"  - {t} (v{installed_exts.get(t, 'unknown')})")
-
-    if not ctx.yes and not prompt_yes_no(
-        f"Are you sure you want to remove {len(targets)} extension(s)?",
-        default=False,
-    ):
-        print("Removal cancelled.")
-        return
-
-    failures = 0
-    for ext_id in targets:
-        print(f"Removing {Colors.CYAN}{ext_id}{Colors.ENDC}...")
+    def fetch_target(
+        target: InstallationTarget,
+    ) -> tuple[ExecutionContext, dict[str, str], BaseException | None]:
+        ctx = ExecutionContext(args, target.config)
         try:
-            run_code_cmd([*ctx.code_binary, "--uninstall-extension", ext_id], retries=0)
-            print(f"  {Colors.GREEN}✓{Colors.ENDC} Removed successfully.")
-        except subprocess.CalledProcessError as e:
-            print(
-                f"  {Colors.RED}✗ Removal failed: {e.stderr.strip() or e}{Colors.ENDC}",
+            return ctx, get_installed_extensions(ctx.code_binary), None
+        except SystemExit as e:
+            if e.code in (0, None):
+                raise
+            return ctx, {}, e
+
+    fetched = _run_parallel_fetch(targets, fetch_target)
+
+    failed_targets: list[str] = []
+    removal_plans: list[tuple[str, ExecutionContext, list[str]]] = []
+
+    for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
+        print_installation_header(target, idx, len(targets))
+        label = _installation_label(target, idx)
+        ctx, installed_exts, err = result
+        if err is not None:
+            _record_target_error(err, label, labelled, failed_targets)
+            continue
+        if not installed_exts:
+            print("No extensions found installed.")
+            continue
+
+        to_remove: list[str] = []
+        if args.extensions:
+            # Resolve partial names to exact extension IDs so 'remove python'
+            # can target ms-python.python. Unlike 'update'/'info' the match
+            # must equal the extension name, not merely appear inside the ID:
+            # removing the wrong extension is not recoverable.
+            to_remove = list(
+                resolve_installed_targets(
+                    args.extensions, installed_exts, exact_name=True
+                )
+            )
+            if not to_remove:
+                print("No matching installed extensions to remove.")
+                continue
+        else:
+            if HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
+                to_remove = select_removals(installed_exts, allow_skip=labelled)
+                if not to_remove:
+                    print("No extensions selected for removal.")
+                    continue
+            else:
+                print(
+                    f"{Colors.RED}Error: Standard input is non-interactive. Please specify extension ID(s) to remove.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                failed_targets.append(label)
+                continue
+
+        print(f"\n{Colors.RED}{Colors.BOLD}Extensions to remove:{Colors.ENDC}")
+        for t in to_remove:
+            print(f"  - {t} (v{installed_exts.get(t, 'unknown')})")
+
+        if not ctx.yes and not prompt_yes_no(
+            f"Are you sure you want to remove {len(to_remove)} extension(s)?",
+            default=False,
+            raise_on_interrupt=True,
+        ):
+            print("Removal cancelled.")
+            continue
+
+        removal_plans.append((label, ctx, to_remove))
+
+    # Ctrl-C reaches only the main thread, so the removal threads learn of it
+    # through this event, or from their own child dying of the same signal.
+    removal_cancel = threading.Event()
+
+    def run_removal(plan: tuple[str, ExecutionContext, list[str]]) -> bool:
+        label, ctx, to_remove = plan
+        prefix = _installation_prefix(label, labelled)
+        ext_dir_lock = get_extensions_dir_lock(ctx.code_binary, ctx.extensions_dir)
+        failures = 0
+        for ext_id in to_remove:
+            if removal_cancel.is_set():
+                return False
+            console_print(f"{prefix}Removing {Colors.CYAN}{ext_id}{Colors.ENDC}...")
+            try:
+                with ext_dir_lock:
+                    run_code_cmd(
+                        [*ctx.code_binary, "--uninstall-extension", ext_id], retries=0
+                    )
+                console_print(
+                    f"{prefix}  {Colors.GREEN}✓{Colors.ENDC} Removed successfully."
+                )
+            except subprocess.CalledProcessError as e:
+                if is_interrupted_exit(e):
+                    removal_cancel.set()
+                    return False
+                console_print(
+                    f"{prefix}  {Colors.RED}✗ Removal failed: {(e.stderr or '').strip() or e}{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                failures += 1
+            # run_code_cmd raises OSError when the binary is missing.
+            except OSError as e:
+                console_print(
+                    f"{prefix}  {Colors.RED}✗ Removal failed: {e}{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                failures += 1
+        if failures:
+            console_print(
+                f"{prefix}{Colors.RED}✗ {failures} of the selected extension(s) failed to be removed.{Colors.ENDC}",
                 file=sys.stderr,
             )
-            failures += 1
-        # run_code_cmd raises OSError when the binary is missing or unexecutable.
-        except OSError as e:
-            print(f"  {Colors.RED}✗ Removal failed: {e}{Colors.ENDC}", file=sys.stderr)
-            failures += 1
+            return False
+        return True
 
-    if failures:
-        print(
-            f"{Colors.RED}✗ {failures} of the selected extension(s) failed to be removed.{Colors.ENDC}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    if removal_plans:
+        tasks: list[Callable[[], bool]] = [
+            partial(run_removal, plan) for plan in removal_plans
+        ]
+        outcomes = _run_daemon_tasks(tasks, removal_cancel.set)
+        if removal_cancel.is_set():
+            # A child died of Ctrl-C without the main thread seeing it.
+            raise KeyboardInterrupt
+        for (label, _, _), ok in zip(removal_plans, outcomes, strict=True):
+            if not ok and label not in failed_targets:
+                failed_targets.append(label)
+
+    _exit_if_failed(failed_targets, labelled)
 
 
-def print_outdated(
-    ctx: ExecutionContext,
+def _print_outdated_results(
     args: argparse.Namespace,
     ext_items: Sequence[tuple[str, str]],
-    unchecked: list[str],
+    updates: Sequence[UpdateInfo],
+    unchecked: Sequence[str],
 ) -> None:
-    updates = check_updates(
-        dict(ext_items),
-        ctx.target_platform,
-        vscode_version=ctx.vscode_version,
-        include_prerelease=ctx.include_prerelease,
-        min_release_age=ctx.min_release_age,
-        extensions_config=ctx.extensions_config,
-        cli_include_prerelease_override=bool(getattr(args, "include_prerelease", None)),
-        cli_min_release_age_override=getattr(args, "min_release_age", None) is not None,
-        service_url=ctx.service_url,
-        token=ctx.token,
-        unchecked=unchecked,
-    )
     if unchecked:
         report_unchecked(unchecked)
     update_ids = {u["id"]: u for u in updates}
@@ -4880,112 +5774,109 @@ def print_outdated(
         )
 
 
-def _collect_quiet_list_ids(
-    args: argparse.Namespace, config: Mapping[str, object], out_ids: set[str]
-) -> None:
-    ctx = ExecutionContext(args, config)
-    installed_exts = get_installed_extensions(ctx.code_binary)
-    if not installed_exts:
-        return
-    ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
-    if args.query:
-        q = args.query.strip().lower()
-        ext_items = [item for item in ext_items if q in item[0]]
-    if args.outdated:
-        unchecked: list[str] = []
-        updates = check_updates(
-            dict(ext_items),
-            ctx.target_platform,
-            vscode_version=ctx.vscode_version,
-            include_prerelease=ctx.include_prerelease,
-            min_release_age=ctx.min_release_age,
-            extensions_config=ctx.extensions_config,
-            cli_include_prerelease_override=bool(
-                getattr(args, "include_prerelease", None)
-            ),
-            cli_min_release_age_override=getattr(args, "min_release_age", None)
-            is not None,
-            service_url=ctx.service_url,
-            token=ctx.token,
-            unchecked=unchecked,
-        )
-        if unchecked:
-            report_unchecked(unchecked)
-        update_ids = {u["id"] for u in updates}
-        out_ids.update(item[0] for item in ext_items if item[0] in update_ids)
-        if unchecked:
-            sys.exit(1)
-        return
-    out_ids.update(ext_id for ext_id, _ in ext_items)
-
-
 def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     targets = resolve_installations(args, config)
-    if len(targets) == 1:
-        _list_for_config(args, targets[0].config)
-        return
+    labelled = len(targets) > 1
+
+    def fetch_target(
+        target: InstallationTarget,
+    ) -> tuple[
+        bool,
+        list[tuple[str, str]],
+        list[UpdateInfo],
+        list[str],
+        BaseException | None,
+    ]:
+        ctx = ExecutionContext(args, target.config)
+        unchecked: list[str] = []
+        try:
+            if args.outdated:
+                installed_exts = _prefetch_installed_and_version(ctx)
+            else:
+                installed_exts = get_installed_extensions(ctx.code_binary)
+            if not installed_exts:
+                return False, [], [], unchecked, None
+            ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
+            if args.query:
+                q = args.query.strip().lower()
+                ext_items = [item for item in ext_items if q in item[0]]
+            updates: list[UpdateInfo] = []
+            if args.outdated:
+                updates = check_updates(
+                    dict(ext_items),
+                    ctx.target_platform,
+                    vscode_version=ctx.vscode_version,
+                    include_prerelease=ctx.include_prerelease,
+                    min_release_age=ctx.min_release_age,
+                    extensions_config=ctx.extensions_config,
+                    cli_include_prerelease_override=bool(
+                        getattr(args, "include_prerelease", None)
+                    ),
+                    cli_min_release_age_override=getattr(args, "min_release_age", None)
+                    is not None,
+                    service_url=ctx.service_url,
+                    token=ctx.token,
+                    unchecked=unchecked,
+                )
+            return True, ext_items, updates, unchecked, None
+        except (GalleryQueryError, SystemExit) as e:
+            if isinstance(e, SystemExit) and e.code in (0, None):
+                raise
+            return False, [], [], unchecked, e
+
+    with _gallery_session() as session:
+        fetched = _run_parallel_fetch(targets, fetch_target, session=session)
 
     if args.quiet:
         collected: set[str] = set()
         failed_targets: list[str] = []
-        for idx, target in enumerate(targets):
-            label = target.name or f"installation #{idx + 1}"
-            try:
-                _collect_quiet_list_ids(args, target.config, collected)
-            except GalleryQueryError as e:
-                print(
-                    f"{Colors.RED}Error ({label}): {e}{Colors.ENDC}",
-                    file=sys.stderr,
-                )
-                failed_targets.append(label)
-            except SystemExit as e:
-                if e.code in (0, None):
-                    raise
-                failed_targets.append(label)
+        for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
+            label = _installation_label(target, idx)
+            _has_installed, ext_items, updates, unchecked, err = result
+            if err is not None:
+                _record_target_error(err, label, labelled, failed_targets)
+                continue
+            if args.outdated:
+                if unchecked:
+                    report_unchecked(unchecked)
+                    failed_targets.append(label)
+                update_ids = {u["id"] for u in updates}
+                collected.update(item[0] for item in ext_items if item[0] in update_ids)
+            else:
+                collected.update(ext_id for ext_id, _ in ext_items)
         for ext_id in sorted(collected):
             print(ext_id)
         if failed_targets:
             sys.exit(1)
         return
 
-    run_for_installations(targets, lambda cfg: _list_for_config(args, cfg))
-
-
-def _list_for_config(args: argparse.Namespace, config: Mapping[str, object]) -> None:
-    ctx = ExecutionContext(args, config)
-    installed_exts = get_installed_extensions(ctx.code_binary)
-
-    if not installed_exts:
-        print("No extensions found installed.")
-        return
-
-    ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
-
-    if args.query:
-        q = args.query.strip().lower()
-        ext_items = [item for item in ext_items if q in item[0]]
-
-    if args.outdated:
-        unchecked: list[str] = []
-        print_outdated(ctx, args, ext_items, unchecked)
-        if unchecked:
-            sys.exit(1)
-        return
-
-    if args.quiet:
-        for ext_id, _ in ext_items:
-            print(ext_id)
-        return
-
-    print(
-        f"{Colors.BOLD}{fit_column('Extension ID', 45)} {fit_column('Version', 15)}{Colors.ENDC}"
-    )
-    print("-" * (45 + 1 + 15))
-    for ext_id, ver in ext_items:
+    failed_targets = []
+    for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
+        print_installation_header(target, idx, len(targets))
+        label = _installation_label(target, idx)
+        has_installed, ext_items, updates, unchecked, err = result
+        if err is not None:
+            _record_target_error(err, label, labelled, failed_targets)
+            continue
+        if not has_installed:
+            print("No extensions found installed.")
+            continue
+        if args.outdated:
+            _print_outdated_results(args, ext_items, updates, unchecked)
+            if unchecked:
+                failed_targets.append(label)
+            continue
         print(
-            f"{Colors.CYAN}{fit_column(ext_id, 45)}{Colors.ENDC} {Colors.YELLOW}{fit_column(ver, 15)}{Colors.ENDC}"
+            f"{Colors.BOLD}{fit_column('Extension ID', 45)} {fit_column('Version', 15)}{Colors.ENDC}"
         )
-    print(f"\nTotal: {len(ext_items)} extension(s)")
+        print("-" * (45 + 1 + 15))
+        for ext_id, ver in ext_items:
+            print(
+                f"{Colors.CYAN}{fit_column(ext_id, 45)}{Colors.ENDC} {Colors.YELLOW}{fit_column(ver, 15)}{Colors.ENDC}"
+            )
+        print(f"\nTotal: {len(ext_items)} extension(s)")
+
+    _exit_if_failed(failed_targets, labelled)
 
 
 def show_search_item_info(
@@ -5055,6 +5946,29 @@ def install_search_items(
     handle_install(install_args, config)
 
 
+def _start_installed_probe(
+    args: argparse.Namespace, targets: Sequence[InstallationTarget]
+) -> _DaemonTasks[dict[str, str]]:
+    """Ask every installation's editor for its extensions, on daemon threads."""
+    return _DaemonTasks(
+        [
+            partial(
+                get_installed_extensions,
+                ExecutionContext(args, t.config).code_binary,
+                ignore_errors=True,
+            )
+            for t in targets
+        ]
+    )
+
+
+def _installed_union(probe: _DaemonTasks[dict[str, str]]) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for exts in probe.join():
+        merged.update(exts)
+    return merged
+
+
 def interactive_search_flow(
     search_results: list[SearchResultItem],
     config: Mapping[str, object],
@@ -5069,12 +5983,9 @@ def interactive_search_flow(
         return
 
     if installed_exts is None:
-        installed_exts = {}
-        for target in resolve_installations(args, config):
-            t_ctx = ExecutionContext(args, target.config)
-            installed_exts.update(
-                get_installed_extensions(t_ctx.code_binary, ignore_errors=True)
-            )
+        installed_exts = _installed_union(
+            _start_installed_probe(args, resolve_installations(args, config))
+        )
     # Bound to its own name so the row renderer below closes over the resolved
     # mapping rather than the still-optional parameter.
     installed_ids = installed_exts
@@ -5144,17 +6055,20 @@ def interactive_search_flow(
                 to_install = [
                     search_results[i]["id"] for i in range(n) if selected[i]
                 ] or [search_results[cursor_idx]["id"]]
-                install_search_items(to_install, config, args)
-                return
+                break
             # Enter opens the detail view, which can hand back to the list.
             outcome = show_search_item_info(search_results[cursor_idx], config, args)
             if outcome == "exit":
                 return
             if outcome == "install":
-                install_search_items([search_results[cursor_idx]["id"]], config, args)
-                return
+                to_install = [search_results[cursor_idx]["id"]]
+                break
     except KeyboardInterrupt:
+        # Ctrl-C while browsing just leaves the picker.
         return
+    # Outside the try: Ctrl-C during the install aborts the run (exit 130)
+    # rather than being taken for leaving the picker.
+    install_search_items(to_install, config, args)
 
 
 def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> None:
@@ -5165,6 +6079,10 @@ def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> Non
         print(
             f"{Colors.BLUE}Searching extension gallery for '{args.query}'...{Colors.ENDC}"
         )
+
+    # The editors list their extensions while the gallery answers. Quiet output
+    # never shows which results are installed, so it skips asking.
+    installed_probe = None if args.quiet else _start_installed_probe(args, targets)
     results = query_marketplace_search(
         args.query,
         max_results=args.max_results,
@@ -5191,12 +6109,7 @@ def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> Non
             print(r["id"])
         return
 
-    installed_exts: dict[str, str] = {}
-    for target in targets:
-        t_ctx = ExecutionContext(args, target.config)
-        installed_exts.update(
-            get_installed_extensions(t_ctx.code_binary, ignore_errors=True)
-        )
+    installed_exts = _installed_union(installed_probe) if installed_probe else {}
 
     if HAS_TTY and sys.stdin.isatty() and sys.stdout.isatty():
         interactive_search_flow(results, config, args, installed_exts=installed_exts)
@@ -5237,6 +6150,21 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     if "@" in ext_id:
         ext_id = ext_id.split("@")[0].strip()
 
+    # The editors answer while the gallery does.
+    version_probe = (
+        None
+        if ctx.no_code_version_check
+        else _DaemonTasks([lambda: ctx.vscode_version])
+    )
+    installed_probe = _DaemonTasks(
+        [
+            partial(
+                query_installed_extensions, ExecutionContext(args, t.config).code_binary
+            )
+            for t in targets
+        ]
+    )
+
     # Anything that is not a well-formed id is treated as a search term, so a
     # malformed one falls back to the gallery search rather than being sent
     # straight to a by-id query that can only answer 'not found'.
@@ -5272,6 +6200,9 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         )
         sys.exit(1)
 
+    vscode_version = version_probe.join()[0] if version_probe else None
+    installed_results = installed_probe.join()
+
     ident = extension_identity(ext_obj)
     full_id = ident.full_id
     display_name = str(ext_obj.get("displayName") or ident.name)
@@ -5296,7 +6227,7 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     compatible_versions = filter_versions(
         versions,
         ctx.target_platform,
-        vscode_version=ctx.vscode_version,
+        vscode_version=vscode_version,
         include_prerelease=eff_include_prerelease,
         skip_versions=skipped_versions,
     )
@@ -5339,9 +6270,9 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     # Almost everything reported here is gallery metadata, so a missing or
     # broken 'code' binary costs the installed-version line, not the command.
     target_statuses: list[tuple[str, str]] = []
-    for idx, target in enumerate(targets):
-        t_ctx = ExecutionContext(args, target.config)
-        t_exts, t_err = query_installed_extensions(t_ctx.code_binary)
+    for idx, (target, (t_exts, t_err)) in enumerate(
+        zip(targets, installed_results, strict=True)
+    ):
         t_ver = t_exts.get(full_id)
         if t_err:
             t_status = f"{Colors.YELLOW}Unknown (cannot query VS Code){Colors.ENDC}"
