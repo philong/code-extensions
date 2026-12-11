@@ -23,6 +23,7 @@ import http.client
 import importlib.util
 import itertools
 import json
+import math
 import os
 import platform
 import queue
@@ -99,6 +100,7 @@ class UpdateInfo(TypedDict):
     eligible_release_date: str
     eligible_platform: str
     eligible_download_url: str | None
+    eligible_in: NotRequired[str | None]
 
 
 class SearchResultItem(TypedDict):
@@ -845,6 +847,38 @@ def parse_age_threshold(age_str: object) -> datetime.timedelta:
     return datetime.timedelta(0)
 
 
+def release_wait_remaining(
+    ver_obj: ExtensionVersion,
+    min_age: datetime.timedelta | None,
+    *,
+    now: datetime.datetime | None = None,
+) -> datetime.timedelta | None:
+    """Return how much longer the version must wait to pass min_age, or None if eligible.
+
+    A version with no min_age, no lastUpdated, or an unparseable timestamp is
+    treated as eligible (None); only a version that is verifiably too recent
+    returns a positive timedelta.
+    """
+    if not min_age or min_age <= datetime.timedelta(0):
+        return None
+    last_updated = ver_obj.get("lastUpdated")
+    if not last_updated:
+        return None
+    try:
+        cleaned_ts = (
+            last_updated[:-1] + "+00:00" if last_updated.endswith("Z") else last_updated
+        )
+        release_dt = datetime.datetime.fromisoformat(cleaned_ts)
+        ref_now = now if now is not None else datetime.datetime.now(datetime.UTC)
+        remaining = min_age - (ref_now - release_dt)
+        return remaining if remaining > datetime.timedelta(0) else None
+    # An unparsable timestamp (ValueError), a non-string one (AttributeError,
+    # TypeError), or a naive one compared against an aware now (TypeError) all
+    # mean the age is unknown, which the gate treats as old enough.
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def released_long_enough(
     ver_obj: ExtensionVersion,
     min_age: datetime.timedelta | None,
@@ -855,23 +889,44 @@ def released_long_enough(
     treated as eligible (True); only a version that is verifiably too recent
     returns False.
     """
-    if not min_age or min_age <= datetime.timedelta(0):
-        return True
-    last_updated = ver_obj.get("lastUpdated")
-    if not last_updated:
-        return True
-    try:
-        cleaned_ts = (
-            last_updated[:-1] + "+00:00" if last_updated.endswith("Z") else last_updated
-        )
-        release_dt = datetime.datetime.fromisoformat(cleaned_ts)
-        now = datetime.datetime.now(datetime.UTC)
-        return now - release_dt >= min_age
-    # An unparsable timestamp (ValueError), a non-string one (AttributeError,
-    # TypeError), or a naive one compared against an aware now (TypeError) all
-    # mean the age is unknown, which the gate treats as old enough.
-    except (AttributeError, TypeError, ValueError):
-        return True
+    return release_wait_remaining(ver_obj, min_age) is None
+
+
+def next_eligible_wait(
+    versions: Sequence[ExtensionVersion],
+    min_age: datetime.timedelta | None,
+    *,
+    now: datetime.datetime | None = None,
+) -> datetime.timedelta | None:
+    """Shortest remaining wait across held-back versions, or None if unknown."""
+    ref_now = now if now is not None else datetime.datetime.now(datetime.UTC)
+    waits = [
+        wait
+        for ver_obj in versions
+        if (wait := release_wait_remaining(ver_obj, min_age, now=ref_now)) is not None
+    ]
+    return min(waits) if waits else None
+
+
+def format_wait_duration(wait: datetime.timedelta) -> str:
+    """Format a positive wait duration concisely so 'in <dur>' fits 12 columns."""
+    total_seconds = wait.total_seconds()
+    if total_seconds < 60:
+        return "<1m"
+    total_minutes = math.ceil(total_seconds / 60)
+    if total_minutes < 60:
+        return f"{total_minutes}m"
+    if total_minutes < 24 * 60:
+        hours, minutes = divmod(total_minutes, 60)
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    total_hours = math.ceil(total_seconds / 3600)
+    days, hours = divmod(total_hours, 24)
+    return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+def format_held_back(wait: datetime.timedelta | None) -> str:
+    """Label for a held-back cell when no eligible version exists yet."""
+    return f"in {format_wait_duration(wait)}" if wait is not None else "held back"
 
 
 CACHE_FILE_PREFIX = "vscode_ext_cache_"
@@ -3133,7 +3188,9 @@ def query_marketplace_search(
                 if eligible_ver_obj != latest_ver_obj:
                     is_held_back = True
             else:
-                eligible_version = "held back"
+                eligible_version = format_held_back(
+                    next_eligible_wait(compatible_versions, eff_min_age)
+                )
                 is_held_back = True
         else:
             all_versions = full_versions
@@ -4981,6 +5038,7 @@ def check_updates(
         eligible_release_date = ""
         # Empty while held back, so the table falls back to latest_platform.
         eligible_platform = ""
+        eligible_in: str | None = None
 
         if eligible_ver_obj:
             eligible_version = eligible_ver_obj["version"]
@@ -4989,6 +5047,10 @@ def check_updates(
                 el_updated[:10] if len(el_updated) >= 10 else el_updated
             )
             eligible_platform = eligible_ver_obj.get("targetPlatform") or "universal"
+        else:
+            wait = next_eligible_wait(compatible_versions, eff_min_age)
+            if wait is not None:
+                eligible_in = format_wait_duration(wait)
 
         latest_platform = latest_ver_obj.get("targetPlatform")
         latest_download_url = get_vsix_download_url(
@@ -5026,6 +5088,7 @@ def check_updates(
                 "eligible_release_date": eligible_release_date,
                 "eligible_platform": eligible_platform,
                 "eligible_download_url": eligible_download_url,
+                "eligible_in": eligible_in,
             }
         )
 
@@ -5040,10 +5103,12 @@ def print_updates_table(updates: Sequence[UpdateInfo]) -> None:
     )
     print("-" * (sum(widths) + len(widths) - 1))
     for update in updates:
+        eligible_in = update.get("eligible_in")
+        held_label = f"in {eligible_in}" if eligible_in else "held back"
         eligible_str = (
             f"{Colors.GREEN}{fit_column(update['eligible'], 12)}{Colors.ENDC}"
             if update["eligible"]
-            else f"{Colors.YELLOW}{fit_column('held back', 12)}{Colors.ENDC}"
+            else f"{Colors.YELLOW}{fit_column(held_label, 12)}{Colors.ENDC}"
         )
         print(
             f"{Colors.CYAN}{fit_column(update['id'], 45)}{Colors.ENDC} "
@@ -5192,8 +5257,10 @@ def select_updates(
             )
         else:
             mark = f"{Colors.YELLOW}!{Colors.ENDC}" if is_selected else " "
+            eligible_in = update.get("eligible_in")
+            held_label = f"in {eligible_in}" if eligible_in else "held back"
             eligible_str = (
-                f"{Colors.YELLOW}{fit_column('held back', W_VER)}{Colors.ENDC}"
+                f"{Colors.YELLOW}{fit_column(held_label, W_VER)}{Colors.ENDC}"
             )
         return (
             f"{prefix} [{mark}] {Colors.CYAN}{fit_column(update['id'], widths['id'])}{Colors.ENDC} "
@@ -6220,6 +6287,7 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     eligible_ver = "unknown"
     is_held_back = False
     latest_ver_obj = None
+    eligible_wait: datetime.timedelta | None = None
 
     if compatible_versions:
         latest_ver_obj = compatible_versions[0]
@@ -6228,8 +6296,11 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         if eligible_ver_obj:
             eligible_ver = eligible_ver_obj["version"]
             is_held_back = eligible_ver != latest_ver
+            if is_held_back:
+                eligible_wait = release_wait_remaining(latest_ver_obj, eff_min_age)
         else:
             eligible_ver = "held back"
+            eligible_wait = next_eligible_wait(compatible_versions, eff_min_age)
             is_held_back = True
     elif isinstance(versions, list) and versions and isinstance(versions[0], dict):
         # Nothing compatible with this host; still report the newest published
@@ -6295,11 +6366,15 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
             el_str = "none"
             note = "no version compatible with this VS Code/platform"
         elif eligible_ver == "held back":
-            el_str = "held back"
+            el_str = format_held_back(eligible_wait)
             note = "held back by min-release-age policy"
         else:
             el_str = f"v{eligible_ver}"
-            note = "held back by min-release-age policy"
+            note = (
+                f"latest eligible in {format_wait_duration(eligible_wait)}; min-release-age policy"
+                if eligible_wait is not None
+                else "held back by min-release-age policy"
+            )
         print(
             f"  {Colors.BOLD}Eligible Ver:{Colors.ENDC} {Colors.YELLOW}{el_str}{Colors.ENDC} ({Colors.YELLOW}{note}{Colors.ENDC})"
         )

@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, Self
 from unittest.mock import MagicMock, call, mock_open, patch
 
@@ -698,7 +698,9 @@ class TestEffectiveExtOptions(unittest.TestCase):
             )
 
         # Without the override the 30d rule holds the fresh version back.
-        self.assertEqual(search()[0]["eligible"], "held back")
+        held = search()[0]
+        self.assertTrue(held["is_held_back"])
+        self.assertEqual(held["eligible"], "in 29d 22h")
         # 'search -a 0' has to be able to override it, like install and info.
         self.assertEqual(
             search(cli_min_release_age_override=True)[0]["eligible"], "2024.2.0"
@@ -765,12 +767,155 @@ class TestEffectiveExtOptions(unittest.TestCase):
             min_release_age=datetime.timedelta(days=30),
         )
         self.assertIsNone(updates[0]["eligible"])
+        self.assertEqual(updates[0].get("eligible_in"), "30d")
 
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ce.print_updates_table(updates)
         row = out.getvalue().splitlines()[-1]
+        self.assertIn("in 30d", row)
         self.assertIn("linux-x64", row)
         self.assertNotIn("universal", row)
+
+    def test_format_wait_duration_boundaries(self) -> None:
+        cases = [
+            (datetime.timedelta(seconds=5), "<1m"),
+            (datetime.timedelta(seconds=59), "<1m"),
+            (datetime.timedelta(seconds=60), "1m"),
+            (datetime.timedelta(minutes=45), "45m"),
+            (datetime.timedelta(minutes=59, seconds=1), "1h"),
+            (datetime.timedelta(hours=2, minutes=6, seconds=10), "2h 7m"),
+            (datetime.timedelta(hours=23, minutes=59), "23h 59m"),
+            (datetime.timedelta(hours=23, minutes=59, seconds=1), "1d"),
+            (datetime.timedelta(hours=24, seconds=1), "1d 1h"),
+            (datetime.timedelta(days=29, hours=22), "29d 22h"),
+            (datetime.timedelta(days=30) - datetime.timedelta(seconds=1), "30d"),
+        ]
+        for delta, expected in cases:
+            with self.subTest(delta=delta):
+                label = ce.format_held_back(delta)
+                self.assertEqual(ce.format_wait_duration(delta), expected)
+                self.assertEqual(label, f"in {expected}")
+                self.assertLessEqual(len(label), 12)
+        self.assertEqual(ce.format_held_back(None), "held back")
+
+    def test_next_eligible_wait_picks_shortest_wait(self) -> None:
+        now = datetime.datetime(2026, 12, 11, 8, 0, tzinfo=datetime.UTC)
+        min_age = datetime.timedelta(hours=12)
+        versions: list[dict[str, Any]] = [
+            {
+                "version": "2.0.2",
+                "lastUpdated": (now - datetime.timedelta(hours=2)).isoformat(),
+            },
+            {
+                "version": "2.0.1",
+                "lastUpdated": (now - datetime.timedelta(hours=10)).isoformat(),
+            },
+        ]
+        self.assertEqual(
+            ce.next_eligible_wait(versions, min_age, now=now),
+            datetime.timedelta(hours=2),
+        )
+        # Missing timestamp or elapsed min_age returns None (no wait).
+        self.assertIsNone(
+            ce.release_wait_remaining({"version": "1.0.0"}, min_age, now=now)
+        )
+        self.assertIsNone(
+            ce.release_wait_remaining(
+                {
+                    "version": "1.0.0",
+                    "lastUpdated": (now - datetime.timedelta(hours=12)).isoformat(),
+                },
+                min_age,
+                now=now,
+            )
+        )
+
+    def test_print_updates_table_falls_back_to_held_back_without_wait(self) -> None:
+        update = make_mock_update()
+        update["eligible"] = None
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ce.print_updates_table([update])
+        self.assertIn("held back", out.getvalue().splitlines()[-1])
+
+    @patch.object(ce, "get_vscode_version", return_value="1.85.0")
+    @patch.object(ce, "query_installed_extensions", return_value=({}, None))
+    @patch.object(ce, "query_marketplace_extensions")
+    def test_handle_info_shows_remaining_wait_for_held_back_versions(
+        self, mock_query: MagicMock, mock_installed: MagicMock, mock_vsver: MagicMock
+    ) -> None:
+        now = datetime.datetime.now(datetime.UTC)
+        args = argparse.Namespace(
+            extension="ms-python.python",
+            code_binary="code",
+            service_url=None,
+            open_vsx=False,
+            open_vsx_token=None,
+            include_prerelease=False,
+            no_code_version_check=False,
+            min_release_age="24h",
+        )
+        # Case 1: only a fresh version exists -> shows remaining wait directly.
+        mock_query.return_value = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python",
+                "python",
+                versions_list=[
+                    {
+                        "version": "2024.2.0",
+                        "lastUpdated": (now - datetime.timedelta(hours=22)).isoformat(),
+                        "targetPlatform": "universal",
+                        "properties": [
+                            {
+                                "key": "Microsoft.VisualStudio.Code.Engine",
+                                "value": "^1.80.0",
+                            }
+                        ],
+                    }
+                ],
+            )
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ce.handle_info(args, {})
+        self.assertRegex(
+            out.getvalue(), r"Eligible Ver:.*in 2h.*held back by min-release-age policy"
+        )
+
+        # Case 2: older version is eligible -> shows eligible version + latest wait.
+        mock_query.return_value = {
+            "ms-python.python": make_mock_gallery_extension(
+                "ms-python",
+                "python",
+                versions_list=[
+                    {
+                        "version": "2024.2.0",
+                        "lastUpdated": (now - datetime.timedelta(hours=22)).isoformat(),
+                        "targetPlatform": "universal",
+                        "properties": [
+                            {
+                                "key": "Microsoft.VisualStudio.Code.Engine",
+                                "value": "^1.80.0",
+                            }
+                        ],
+                    },
+                    {
+                        "version": "2024.1.0",
+                        "lastUpdated": (now - datetime.timedelta(days=5)).isoformat(),
+                        "targetPlatform": "universal",
+                        "properties": [
+                            {
+                                "key": "Microsoft.VisualStudio.Code.Engine",
+                                "value": "^1.80.0",
+                            }
+                        ],
+                    },
+                ],
+            )
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ce.handle_info(args, {})
+        self.assertRegex(
+            out.getvalue(), r"Eligible Ver:.*v2024\.1\.0.*latest eligible in 2h"
+        )
 
 
 # =====================================================================
@@ -7069,7 +7214,7 @@ class TestParallelizationAndSourceLocking(unittest.TestCase):
         }
 
         # 1. handle_remove: confirm code ("y"), Ctrl-C at codium -> nothing removed.
-        remove_inputs = iter(["y", KeyboardInterrupt()])
+        remove_inputs: Iterator[str | BaseException] = iter(["y", KeyboardInterrupt()])
 
         def fake_input_remove(_prompt: str) -> str:
             nxt = next(remove_inputs)
@@ -7102,7 +7247,7 @@ class TestParallelizationAndSourceLocking(unittest.TestCase):
                 "ms-python", "python", "2024.2.0", last_updated=fresh_ts
             )
         }
-        install_inputs = iter(["y", KeyboardInterrupt()])
+        install_inputs: Iterator[str | BaseException] = iter(["y", KeyboardInterrupt()])
 
         def fake_input_install(_prompt: str) -> str:
             nxt = next(install_inputs)
