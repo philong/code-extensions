@@ -4561,6 +4561,25 @@ def _run_install_plans(plans: Sequence[_ExecutionPlan], labelled: bool) -> list[
             plan.ctx.code_binary, plan.ctx.extensions_dir
         )
         failures = list(plan.pre_failures)
+
+        def restore() -> None:
+            # An explicit version is a deliberate pin, so only the extensions
+            # that were auto-updating get that state back. One that was never
+            # reached is still unpinned, which makes this a no-op for it.
+            failed_set = set(failures)
+            restore_auto_update(
+                plan.ctx.code_binary,
+                [
+                    job.display_id
+                    for job in plan.jobs
+                    if job.display_id.lower() in plan.auto_updating
+                    and job.display_id not in failed_set
+                ],
+                plan.ctx.extensions_dir,
+                prefix=prefix,
+                ext_dir_lock=ext_dir_lock,
+            )
+
         try:
             failures += download_and_install(
                 plan.ctx.code_binary,
@@ -4575,26 +4594,23 @@ def _run_install_plans(plans: Sequence[_ExecutionPlan], labelled: bool) -> list[
                 cancel_event=cancel_event,
                 ext_dir_lock=ext_dir_lock,
             )
+        except BaseException as e:
+            # The next run would take the pins VS Code just set for the user's
+            # own choice, so undo them for what was installed. After a second
+            # Ctrl-C an install may still hold the lock: do not wait for it.
+            timeout = 1 if isinstance(e, KeyboardInterrupt) else -1
+            if ext_dir_lock.acquire(timeout=timeout):
+                try:
+                    restore()
+                finally:
+                    ext_dir_lock.release()
+            raise
         finally:
             # An exit or Ctrl-C mid-batch must not leak the private temp
             # directory; `clean` is a backstop, not the plan.
             discard_download_dir(plan.target.directory, plan.target.is_private_temp)
 
-        # An explicit version is a deliberate pin, so only the extensions that
-        # were auto-updating get that state back.
-        failed_set = set(failures)
-        restore_auto_update(
-            plan.ctx.code_binary,
-            [
-                job.display_id
-                for job in plan.jobs
-                if job.display_id.lower() in plan.auto_updating
-                and job.display_id not in failed_set
-            ],
-            plan.ctx.extensions_dir,
-            prefix=prefix,
-            ext_dir_lock=ext_dir_lock,
-        )
+        restore()
         if failures:
             console_print(
                 f"{prefix}{Colors.RED}✗ {len(failures)} of the {'requested' if plan.error_verb == 'install' else 'selected'} extension(s) failed to {plan.error_verb}.{Colors.ENDC}",

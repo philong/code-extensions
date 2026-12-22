@@ -7798,5 +7798,83 @@ class TestForceDoesNotDowngrade(unittest.TestCase):
         self.assertIn("no compatible build", self.err)
 
 
+class TestInterruptKeepsAutoUpdate(unittest.TestCase):
+    def interrupt(self, lock_is_held: bool) -> list[Any]:
+        """Ctrl-C after pub.done was installed and before pub.todo was."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ext_json = os.path.join(tmp_dir, "extensions.json")
+
+            def write(done_pinned: bool) -> None:
+                with open(ext_json, "w", encoding="utf-8") as f:
+                    json.dump(
+                        [
+                            {
+                                "identifier": {"id": "pub.done"},
+                                "metadata": {"pinned": done_pinned},
+                            },
+                            {"identifier": {"id": "pub.todo"}, "metadata": {}},
+                        ],
+                        f,
+                    )
+
+            write(False)
+            release = threading.Event()
+            held = threading.Event()
+
+            def hold(lock: Any) -> None:
+                with lock:
+                    held.set()
+                    release.wait(10)
+
+            def interrupted(*_args: Any, **kwargs: Any) -> list[str]:
+                write(True)
+                if lock_is_held:
+                    threading.Thread(
+                        target=hold, args=(kwargs["ext_dir_lock"],), daemon=True
+                    ).start()
+                    held.wait(5)
+                raise KeyboardInterrupt
+
+            args = argparse.Namespace(code_binary="code", no_code_version_check=True)
+            plan = ce._ExecutionPlan(
+                label="code",
+                ctx=ce.ExecutionContext(args, {"extensions_dir": tmp_dir}),
+                target=ce.DownloadTarget(tmp_dir, False, is_cache=True),
+                jobs=[
+                    ce.InstallJob(
+                        display_id=ext_id,
+                        version="2.0.0",
+                        platform="universal",
+                        url="https://example.com/a.vsix",
+                        filepath=os.path.join(tmp_dir, ext_id),
+                    )
+                    for ext_id in ("pub.done", "pub.todo")
+                ],
+                auto_updating={"pub.done", "pub.todo"},
+                pre_failures=[],
+                unchecked=[],
+                error_verb="update",
+            )
+            try:
+                with (
+                    patch.object(ce, "download_and_install", side_effect=interrupted),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    ce._run_install_plans([plan], labelled=False)
+            finally:
+                release.set()
+            with open(ext_json, encoding="utf-8") as f:
+                return [entry["metadata"] for entry in json.load(f)]
+
+    def test_installed_extensions_get_auto_update_back(self) -> None:
+        self.assertEqual(self.interrupt(lock_is_held=False), [{"pinned": False}, {}])
+
+    def test_a_running_install_does_not_block_the_exit(self) -> None:
+        started = time.monotonic()
+        self.interrupt(lock_is_held=True)
+        self.assertLess(time.monotonic() - started, 5)
+
+
 if __name__ == "__main__":
     unittest.main()
