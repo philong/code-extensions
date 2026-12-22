@@ -589,6 +589,11 @@ class TestReleaseAgeGating(unittest.TestCase):
     def test_parse_age_threshold_invalid(self) -> None:
         with self.assertRaises(ValueError):
             ce.parse_age_threshold("invalid_age")
+        # Blank is what an unset shell variable expands to; it must not turn
+        # the gate off. An oversized age must not escape as an OverflowError.
+        for age in ("", "  ", "9999999999d"):
+            with self.subTest(age=age), self.assertRaises(ValueError):
+                ce.parse_age_threshold(age)
 
     def test_released_long_enough(self) -> None:
         now = datetime.datetime.now(datetime.UTC)
@@ -7634,6 +7639,185 @@ class TestCtrlCStopsQueuedWork(unittest.TestCase):
         ):
             ce.interactive_search_flow([item], {}, argparse.Namespace(), {})
         mock_install.assert_not_called()
+
+
+class TestCommandSplitting(unittest.TestCase):
+    def test_an_existing_path_with_spaces_is_one_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "Visual Studio Code")
+            with open(path, "w", encoding="utf-8"):
+                pass
+            self.assertEqual(ce.parse_code_binary(path), [path])
+            self.assertEqual(
+                ce.parse_code_binary(f"'{path}' --disable-telemetry"),
+                [path, "--disable-telemetry"],
+            )
+
+    def test_windows_paths_keep_backslashes_and_lose_quotes(self) -> None:
+        cases = [
+            (
+                r"C:\bin\code.cmd --disable-telemetry",
+                [r"C:\bin\code.cmd", "--disable-telemetry"],
+            ),
+            (
+                r'"C:\Program Files\Notepad++\notepad++.exe" -multiInst',
+                [r"C:\Program Files\Notepad++\notepad++.exe", "-multiInst"],
+            ),
+            (
+                r'code --extensions-dir="C:\My Ext"',
+                ["code", r"--extensions-dir=C:\My Ext"],
+            ),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command), patch.object(ce.os, "name", "nt"):
+                self.assertEqual(ce.split_command(command), expected)
+
+
+class TestOpenVsxPrecedence(unittest.TestCase):
+    def test_a_cli_service_url_overrides_open_vsx_from_the_config(self) -> None:
+        url = "https://gallery.internal/api"
+        config = {"open_vsx": True}
+        args = argparse.Namespace(service_url=url, open_vsx=None)
+        self.assertEqual(ce.resolve_service_url(args, config), url)
+        with patch.dict(os.environ, {"OVSX_PAT": "pat"}):
+            self.assertIsNone(ce.resolve_token_for_service(url, args, config))
+
+        args = argparse.Namespace(service_url=None, open_vsx=None)
+        self.assertEqual(ce.resolve_service_url(args, config), ce.OPEN_VSX_SERVICE_URL)
+        args = argparse.Namespace(service_url=url, open_vsx=True)
+        self.assertEqual(ce.resolve_service_url(args, {}), ce.OPEN_VSX_SERVICE_URL)
+
+    def test_a_configured_token_stays_with_the_configured_gallery(self) -> None:
+        own = "https://vsx.internal/api"
+        other = "https://other.example/api"
+        cases: list[tuple[dict[str, object], str, str | None, str | None]] = [
+            ({"open_vsx": True}, other, None, None),
+            ({"open_vsx": True}, "http://other.example/api", None, None),
+            ({"open_vsx": True, "service_url": own}, own, None, None),
+            ({}, other, None, None),
+            ({"service_url": own}, other, None, None),
+            ({"service_url": own}, "http://vsx.internal/api", None, None),
+            # The same gallery, Open VSX itself, or a token given alongside.
+            ({"service_url": own}, "https://vsx.internal/v2", None, "secret"),
+            ({"open_vsx": True}, ce.OPEN_VSX_SERVICE_URL, None, "secret"),
+            ({"open_vsx": True}, other, "cli", "cli"),
+        ]
+        for config, url, cli_token, expected in cases:
+            with self.subTest(config=config, url=url, cli_token=cli_token):
+                args = argparse.Namespace(
+                    service_url=url, open_vsx=None, open_vsx_token=cli_token
+                )
+                ctx = ce.ExecutionContext(args, {**config, "open_vsx_token": "secret"})
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(ctx.token, expected)
+
+        # Without --service-url, a self-hosted gallery still gets its token.
+        args = argparse.Namespace(service_url=None, open_vsx=None)
+        config = {"service_url": own, "open_vsx_token": "secret"}
+        self.assertEqual(ce.ExecutionContext(args, config).token, "secret")
+
+    def test_an_inherited_token_stays_with_the_global_gallery(self) -> None:
+        own = "https://vsx.internal/api"
+        other = "https://other.example/api"
+        cases: list[
+            tuple[dict[str, object], dict[str, object], dict[str, object], str | None]
+        ] = [
+            ({}, {"service_url": other}, {}, None),
+            ({"open_vsx": True}, {"service_url": other}, {}, None),
+            ({"service_url": own}, {"service_url": other}, {}, None),
+            ({"service_url": own}, {}, {"service_url": other}, None),
+            # The same gallery, Open VSX, or a token set for the installation.
+            ({"service_url": own}, {}, {}, "secret"),
+            ({"service_url": own}, {"service_url": own}, {}, "secret"),
+            (
+                {"service_url": own},
+                {"service_url": other},
+                {"service_url": own},
+                "secret",
+            ),
+            ({}, {"open_vsx": True}, {}, "secret"),
+            ({}, {"service_url": other}, {"open_vsx": True}, "secret"),
+            ({}, {"service_url": other, "open_vsx_token": "inst"}, {}, "inst"),
+            ({}, {"service_url": other}, {"open_vsx_token": "cli"}, "cli"),
+        ]
+        for top, inst, flags, expected in cases:
+            with self.subTest(top=top, inst=inst, flags=flags):
+                config = {**top, "open_vsx_token": "secret"}
+                merged = ce.merge_installation_config(config, "codium", inst)
+                args = argparse.Namespace(
+                    **{
+                        "service_url": None,
+                        "open_vsx": None,
+                        "open_vsx_token": None,
+                        **flags,
+                    }
+                )
+                self.assertEqual(ce.ExecutionContext(args, merged).token, expected)
+
+
+class TestConfigFileMistakes(unittest.TestCase):
+    config_path: str = ""
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.config_path = os.path.join(tmpdir.name, "config.toml")
+        patcher = patch.dict(os.environ, {"CODE_EXTENSIONS_CONFIG": self.config_path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def load(self, text: str) -> tuple[dict[str, Any], str]:
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(text)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            config = ce.load_config()
+        return config["extensions"], err.getvalue()
+
+    def config_set(self, key: str, value: str) -> str:
+        args = argparse.Namespace(action="set", key=key, value=value)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ce.handle_config(args, ce.load_config())
+        return out.getvalue()
+
+    def test_bad_extension_rules_are_reported(self) -> None:
+        cases = [
+            ('[extensions."a.b"]\nmin_release_age = "7 days"', "min_release_age"),
+            ('[extensions."a.b"]\nignore = "maybe"', "ignore"),
+            ('[extensions."a.b"]\nignroe = true', "ignroe"),
+            ("[extensions.a.b]\nignore = true", '[extensions."a.b"]'),
+            ("[extensions.nodot]\nignore = true", "nodot"),
+            ('[extensions]\n"a.b" = true', "a.b"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                rules, err = self.load(text)
+                self.assertIn("Warning", err)
+                self.assertIn(expected, err)
+                self.assertFalse(rules.get("a.b"))
+
+    def test_good_extension_rules_are_silent(self) -> None:
+        rules, err = self.load(
+            '[extensions."A.b"]\nmin-release-age = "3d"\nskip-versions = ["1.0"]'
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(
+            rules, {"a.b": {"min_release_age": "3d", "skip_versions": ["1.0"]}}
+        )
+
+    def test_set_skip_versions_accepts_the_documented_list_form(self) -> None:
+        for value in ("['1.2.3', \"1.2.4\"]", "1.2.3,1.2.4", "[1.2.3 1.2.4]"):
+            with self.subTest(value=value):
+                self.config_set("a.b.skip_versions", value)
+                self.assertEqual(
+                    ce.load_config()["extensions"]["a.b"]["skip_versions"],
+                    ["1.2.3", "1.2.4"],
+                )
+
+    def test_set_does_not_echo_a_token(self) -> None:
+        for key in ("open_vsx_token", "installations.code.open_vsx_token"):
+            with self.subTest(key=key):
+                self.assertNotIn("s3cret", self.config_set(key, "s3cret"))
+        self.assertEqual(ce.load_config()["open_vsx_token"], "s3cret")
 
 
 class TestGalleryTextIsSafeToPrint(unittest.TestCase):

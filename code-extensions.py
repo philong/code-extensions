@@ -404,12 +404,31 @@ def parse_version(
     )
 
 
+def split_command(command: str) -> list[str]:
+    """Split a user-written command line into arguments.
+
+    A string that is itself an existing file is one argument, so a path with
+    spaces needs no quotes. On Windows the backslash is a path separator, not an
+    escape character. Raises ValueError on an unbalanced quote.
+    """
+    whole = os.path.expanduser(command.strip())
+    if os.path.isfile(whole):
+        return [whole]
+    if os.name != "nt":
+        return shlex.split(command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=False)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    return list(lexer)
+
+
 def parse_code_binary(code_binary: object) -> list[str]:
     if isinstance(code_binary, (list, tuple)):
         tokens = [str(x) for x in code_binary]
     elif isinstance(code_binary, str):
         try:
-            tokens = shlex.split(code_binary)
+            tokens = split_command(code_binary)
         except ValueError:
             # Unbalanced quote: fall back to the raw string as a single token.
             tokens = [code_binary]
@@ -875,9 +894,16 @@ def get_engine_constraint(version_obj: object) -> str | None:
 
 
 def parse_age_threshold(age_str: object) -> datetime.timedelta:
-    if not age_str:
+    """Parse an age such as '24h'; raises ValueError on anything else.
+
+    A blank string is invalid rather than zero: it is what an unset variable in
+    a script expands to, and must not silently turn the release-age gate off.
+    """
+    if age_str is None:
         return datetime.timedelta(0)
     age_str_clean = str(age_str).lower().strip()
+    if not age_str_clean:
+        raise ValueError("Empty age. Use '0' to disable the age requirement.")
     if age_str_clean in ("0", "0h", "0d", "0m"):
         return datetime.timedelta(0)
 
@@ -888,13 +914,14 @@ def parse_age_threshold(age_str: object) -> datetime.timedelta:
         )
     value, unit = match.groups()
     val_int = int(value)
-    if unit == "h":
-        return datetime.timedelta(hours=val_int)
-    elif unit == "d":
-        return datetime.timedelta(days=val_int)
-    elif unit == "m":
+    try:
+        if unit == "h":
+            return datetime.timedelta(hours=val_int)
+        elif unit == "d":
+            return datetime.timedelta(days=val_int)
         return datetime.timedelta(minutes=val_int)
-    return datetime.timedelta(0)
+    except OverflowError:
+        raise ValueError(f"Age '{age_str_clean}' is too large.") from None
 
 
 def release_wait_remaining(
@@ -1300,7 +1327,13 @@ def coerce_config_value(val: object, expected_type: type) -> TomlValue:
         if isinstance(val, list):
             return [str(v) for v in val]
         if isinstance(val, str):
-            items = [p for p in re.split(r"[,\s]+", val.strip()) if p]
+            # Also accept the bracketed, quoted form the help text shows.
+            text = val.strip()
+            if text.startswith("[") and text.endswith("]"):
+                text = text[1:-1]
+            items = [
+                item for p in re.split(r"[,\s]+", text) if (item := p.strip("'\""))
+            ]
             if not items:
                 raise ValueError("expected a list of values, got an empty value")
             return items
@@ -1414,22 +1447,42 @@ def load_config() -> dict[str, object]:
     if "extension" in parsed and isinstance(parsed["extension"], dict):
         ext_sections.update(parsed["extension"])
 
+    def warn_ext(message: str) -> None:
+        print(
+            f"{Colors.YELLOW}Warning: {message} in config file '{config_path}'. Ignoring.{Colors.ENDC}",
+            file=sys.stderr,
+        )
+
     for ext_id, ext_data in ext_sections.items():
         if not isinstance(ext_data, dict):
+            warn_ext(f"Expected a table for 'extensions.{ext_id}'")
             continue
         ext_id_lower = str(ext_id).strip().lower()
         norm_ext_cfg: dict[str, object] = {}
 
+        nested = [k for k, v in ext_data.items() if isinstance(v, dict)]
+        valid_id = is_valid_extension_id(ext_id_lower)
+        if not valid_id and not nested:
+            warn_ext(f"Invalid extension ID '{ext_id}'")
+
         for key, val in ext_data.items():
+            if not valid_id and key in nested:
+                # TOML reads an unquoted [extensions.pub.name] as nested tables.
+                warn_ext(f'Unquoted extension ID (write [extensions."{ext_id}.{key}"])')
+                continue
             norm_key = key.replace("-", "_")
             if norm_key not in EXT_OPTION_TYPES:
+                warn_ext(f"Unknown option '{key}' for extension '{ext_id}'")
                 continue
             try:
-                norm_ext_cfg[norm_key] = coerce_config_value(
-                    val, EXT_OPTION_TYPES[norm_key]
+                coerced = coerce_config_value(val, EXT_OPTION_TYPES[norm_key])
+                if norm_key == "min_release_age":
+                    parse_age_threshold(coerced)
+                norm_ext_cfg[norm_key] = coerced
+            except ValueError as e:
+                warn_ext(
+                    f"Invalid value for 'extensions.{ext_id}.{key}' ({str(e).rstrip('.')})"
                 )
-            except ValueError:
-                pass
 
         extensions_dict = config["extensions"]
         if isinstance(extensions_dict, dict):
@@ -1512,11 +1565,19 @@ def resolve_option(
     return default
 
 
+def resolve_open_vsx(args: object, config: Mapping[str, object]) -> bool:
+    """Whether Open VSX is selected.
+
+    A --service-url on the command line overrides open_vsx from the config.
+    """
+    cli_open_vsx = getattr(args, "open_vsx", None) if args else None
+    if not cli_open_vsx and args and getattr(args, "service_url", None) is not None:
+        return False
+    return bool(resolve_option(cli_open_vsx, config, "open_vsx", False))
+
+
 def resolve_service_url(args: object, config: Mapping[str, object]) -> str:
-    open_vsx = resolve_option(
-        getattr(args, "open_vsx", None) if args else None, config, "open_vsx", False
-    )
-    if open_vsx:
+    if resolve_open_vsx(args, config):
         return OPEN_VSX_SERVICE_URL
     url: str = str(
         resolve_option(
@@ -2135,7 +2196,7 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
 
         editor_cmd = resolve_editor()
         try:
-            parts = shlex.split(editor_cmd, posix=(os.name != "nt"))
+            parts = split_command(editor_cmd)
         except ValueError as e:
             print(
                 f"{Colors.RED}Error: Invalid editor command '{editor_cmd}': {e}{Colors.ENDC}",
@@ -2315,7 +2376,7 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
             stored_val,
         )
         print(
-            f"  {Colors.GREEN}✓ Set '{args.key}' = {raw_val!r} in {config_path}{Colors.ENDC}"
+            f"  {Colors.GREEN}✓ Set '{args.key}' = {redact_config_value(norm_key, stored_val)}{Colors.GREEN} in {config_path}{Colors.ENDC}"
         )
         return
 
@@ -2509,18 +2570,25 @@ def resolve_open_vsx_token(
     return os.environ.get("OVSX_PAT")
 
 
+# Set by merge_installation_config, never read from the file: the gallery that an
+# installation's inherited open_vsx_token belongs to.
+TOKEN_GALLERY_KEY = "_open_vsx_token_gallery"
+
+
+def configured_gallery(config: Mapping[str, object]) -> str:
+    """The gallery URL a config selects, leaving command-line flags aside."""
+    if config.get("open_vsx"):
+        return OPEN_VSX_SERVICE_URL
+    return str(config.get("service_url") or DEFAULT_SERVICE_URL)
+
+
 def resolve_token_for_service(
     service_url: str,
     args: object = None,
     config: Mapping[str, object] | None = None,
 ) -> str | None:
     config = config or {}
-    open_vsx = resolve_option(
-        getattr(args, "open_vsx", None) if args else None,
-        config,
-        "open_vsx",
-        False,
-    )
+    open_vsx = resolve_open_vsx(args, config)
     has_cli_token = (
         hasattr(args, "open_vsx_token")
         and getattr(args, "open_vsx_token", None) is not None
@@ -2528,6 +2596,12 @@ def resolve_token_for_service(
     has_cfg_token = bool(config.get("open_vsx_token"))
     if is_open_vsx_url(service_url) or open_vsx:
         return resolve_open_vsx_token(args, config)
+    # The configured token belongs to the gallery configured alongside it. One
+    # named by --service-url or by a single installation must not receive it.
+    if not has_cli_token and url_origin(service_url) != url_origin(
+        str(config.get(TOKEN_GALLERY_KEY) or configured_gallery(config))
+    ):
+        return None
     # A configured token also covers self-hosted Open VSX registries, whose URLs
     # this tool cannot recognize - but never Microsoft's Marketplace, which would
     # otherwise be handed the credential simply because one happens to be set.
@@ -2569,6 +2643,8 @@ def merge_installation_config(
     # open_vsx, do not let a global open_vsx=true override it.
     if "service_url" in inst_cfg and "open_vsx" not in inst_cfg:
         merged["open_vsx"] = False
+    if "open_vsx_token" not in inst_cfg:
+        merged[TOKEN_GALLERY_KEY] = configured_gallery(config)
     return merged
 
 
