@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import email
 import email.message
+import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -24,7 +25,6 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
-import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, Self
 from unittest.mock import MagicMock, call, mock_open, patch
@@ -1063,15 +1063,15 @@ class TestGalleryPayloadHardening(unittest.TestCase):
             )
 
         mock_post.side_effect = [None, {"results": [{"extensions": [good]}]}]
-        unchecked: list[str] = []
+        unchecked = ce.UncheckedExtensions([], [], [])
         updates = check(unchecked)
         self.assertEqual([u["id"] for u in updates], ["ms-python.python"])
-        self.assertEqual(len(unchecked), 50)
+        self.assertEqual(len(unchecked.failed), 50)
 
         # Nothing checked at all is a failed query, not a partial answer.
         mock_post.side_effect = [None, None]
         with self.assertRaises(ce.GalleryQueryError):
-            check([])
+            check(ce.UncheckedExtensions([], [], []))
 
     @patch.object(ce, "cleanup_stale_cache")
     @patch.object(ce, "_post_extension_query", return_value=None)
@@ -1187,7 +1187,7 @@ class TestSecurityAndHostValidation(unittest.TestCase):
         )
         self.assertEqual(
             ce.resolve_token_for_service(
-                ce.DEFAULT_SERVICE_URL,
+                ce.OPEN_VSX_SERVICE_URL,
                 argparse.Namespace(open_vsx=True),
                 {"open_vsx_token": "secret_pat"},
             ),
@@ -1891,8 +1891,7 @@ class TestDownloadVsix(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(self.filepath)), [])
 
     def test_download_refuses_a_truncated_package(self) -> None:
-        compressor = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
-        gzipped = compressor.compress(b"payload" * 100) + compressor.flush()
+        gzipped = gzip.compress(b"payload" * 100)
         cases = [
             (b"x" * 100, {"Content-Length": "1000"}),
             (gzipped[:-10], {"Content-Encoding": "gzip"}),
@@ -1931,8 +1930,7 @@ class TestDownloadVsix(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(self.filepath)), ["ext.vsix"])
 
     def test_download_decompresses_a_gzip_encoded_package(self) -> None:
-        compressor = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
-        body = compressor.compress(b"PK\x03\x04payload") + compressor.flush()
+        body = gzip.compress(b"PK\x03\x04payload")
 
         self.download(
             FakeDownloadResponse(body, {"Content-Encoding": "gzip"}),
@@ -3203,8 +3201,8 @@ class TestHandleUpdateIntegration(unittest.TestCase):
         mock_download: MagicMock,
         mock_run: MagicMock,
     ) -> None:
-        def check(*args: Any, unchecked: list[str], **kwargs: Any) -> Any:
-            unchecked.append("redhat.java")
+        def check(*args: Any, unchecked: Any, **kwargs: Any) -> Any:
+            unchecked.failed.append("redhat.java")
             return [make_mock_update(installed="2024.1.0")]
 
         mock_check.side_effect = check
@@ -3651,8 +3649,8 @@ class TestHandleListIntegration(unittest.TestCase):
     def test_handle_list_outdated_reports_unchecked_extensions(
         self, mock_installed: MagicMock, mock_updates: MagicMock, mock_vsver: MagicMock
     ) -> None:
-        def check(*args: Any, unchecked: list[str], **kwargs: Any) -> Any:
-            unchecked.append("redhat.java")
+        def check(*args: Any, unchecked: Any, **kwargs: Any) -> Any:
+            unchecked.failed.append("redhat.java")
             return [{"id": "ms-python.python", "latest": "2024.2.0"}]
 
         mock_updates.side_effect = check
@@ -7725,6 +7723,7 @@ class TestOpenVsxPrecedence(unittest.TestCase):
             ({}, {"service_url": other}, {}, None),
             ({"open_vsx": True}, {"service_url": other}, {}, None),
             ({"service_url": own}, {"service_url": other}, {}, None),
+            ({"service_url": ""}, {"service_url": other}, {}, None),
             ({"service_url": own}, {}, {"service_url": other}, None),
             # The same gallery, Open VSX, or a token set for the installation.
             ({"service_url": own}, {}, {}, "secret"),
@@ -7869,11 +7868,7 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
 
     def test_null_fields_do_not_abort_an_update_check(self) -> None:
         def entry(name: str, versions: object) -> dict[str, Any]:
-            return {
-                "publisher": {"publisherName": "pub"},
-                "extensionName": name,
-                "versions": versions,
-            }
+            return {**make_mock_gallery_extension("pub", name), "versions": versions}
 
         data = {
             "pub.a": entry("a", [{"version": "2.0.0", "lastUpdated": None}]),
@@ -7888,11 +7883,7 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
 
 class TestUncheckedExtensionsAreReported(unittest.TestCase):
     gallery: ClassVar[dict[str, Any]] = {
-        "pub.ok": {
-            "publisher": {"publisherName": "pub"},
-            "extensionName": "ok",
-            "versions": [{"version": "1.0.0"}],
-        }
+        "pub.ok": make_mock_gallery_extension("pub", "ok", "1.0.0")
     }
 
     def run_cli(self, *argv: str) -> tuple[str, str]:
@@ -7950,15 +7941,15 @@ class TestForceDoesNotDowngrade(unittest.TestCase):
         rules: dict[str, object] | None = None,
     ) -> Any:
         gallery = {
-            "a.b": {
-                "publisher": {"publisherName": "a"},
-                "extensionName": "b",
-                "versions": versions
+            "a.b": make_mock_gallery_extension(
+                "a",
+                "b",
+                versions_list=versions
                 or [
                     {"version": "2.0.0", "lastUpdated": self.FRESH},
                     {"version": "1.0.0", "lastUpdated": self.OLD},
                 ],
-            }
+            )
         }
         args = argparse.Namespace(
             force=True,
@@ -8094,6 +8085,7 @@ class TestInterruptKeepsAutoUpdate(unittest.TestCase):
             try:
                 with (
                     patch.object(ce, "download_and_install", side_effect=interrupted),
+                    patch.object(ce, "INTERRUPT_LOCK_TIMEOUT", 0.05),
                     contextlib.redirect_stdout(io.StringIO()),
                     self.assertRaises(KeyboardInterrupt),
                 ):
@@ -8113,57 +8105,38 @@ class TestInterruptKeepsAutoUpdate(unittest.TestCase):
 
 
 class TestCompletionScriptSetup(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
-    def test_zsh_eval_registers_the_completion(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            script = os.path.join(tmp_dir, "completion.zsh")
-            with open(script, "w", encoding="utf-8") as f:
-                f.write(ce.ZSH_COMPLETION_SCRIPT)
-            result = subprocess.run(
-                [
-                    "zsh",
-                    "-f",
-                    "-c",
-                    (
-                        "autoload -Uz compinit; compinit -u -D; "
-                        'eval "$(<$1)"; print -r -- "$_comps[code-extensions]"'
-                    ),
-                    "zsh",
-                    script,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.strip(), "_code_extensions")
-
-    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
-    def test_zsh_autoloaded_file_completes_on_every_call(self) -> None:
+    def run_zsh(self, commands: str) -> str:
+        """Run commands with $1 set to a directory holding _code-extensions."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             script = os.path.join(tmp_dir, "_code-extensions")
             with open(script, "w", encoding="utf-8") as f:
                 f.write(ce.ZSH_COMPLETION_SCRIPT)
             result = subprocess.run(
-                [
-                    "zsh",
-                    "-f",
-                    "-c",
-                    (
-                        "fpath=($1 $fpath); autoload -Uz _code-extensions; "
-                        "_arguments() { print completed }; "
-                        "compdef() { print registered }; "
-                        "repeat 3 _code-extensions"
-                    ),
-                    "zsh",
-                    tmp_dir,
-                ],
+                ["zsh", "-f", "-c", commands, "zsh", tmp_dir],
                 capture_output=True,
                 text=True,
                 check=False,
             )
         self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout.split(), ["completed"] * 3)
+        return result.stdout
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+    def test_zsh_eval_registers_the_completion(self) -> None:
+        out = self.run_zsh(
+            "autoload -Uz compinit; compinit -u -D; "
+            'eval "$(<$1/_code-extensions)"; print -r -- "$_comps[code-extensions]"'
+        )
+        self.assertEqual(out.strip(), "_code_extensions")
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+    def test_zsh_autoloaded_file_completes_on_every_call(self) -> None:
+        out = self.run_zsh(
+            "fpath=($1 $fpath); autoload -Uz _code-extensions; "
+            "_arguments() { print completed }; "
+            "compdef() { print registered }; "
+            "repeat 3 _code-extensions"
+        )
+        self.assertEqual(out.split(), ["completed"] * 3)
 
     def test_powershell_counts_the_empty_word_after_a_space(self) -> None:
         script = ce.POWERSHELL_COMPLETION_SCRIPT

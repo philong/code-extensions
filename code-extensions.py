@@ -45,7 +45,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache, partial
-from typing import IO, NamedTuple, NotRequired, TextIO, TypedDict, cast, override
+from typing import IO, Any, NamedTuple, NotRequired, TextIO, TypedDict, cast, override
 
 TomlScalar = str | int | float | bool
 TomlValue = TomlScalar | list[str] | dict[str, object]
@@ -132,6 +132,11 @@ MAX_VSIX_BYTES = 1024 * 1024 * 1024
 DOWNLOAD_ERRORS = (OSError, http.client.HTTPException, zlib.error, ValueError)
 
 
+# Seconds to wait, after Ctrl-C, for a running install to release the extensions
+# directory.
+INTERRUPT_LOCK_TIMEOUT = 1.0
+
+
 class TruncatedDownloadError(http.client.HTTPException):
     """The connection closed before the whole package arrived.
 
@@ -170,6 +175,8 @@ def strip_control_chars(value: object) -> object:
 
     Publishers choose their display names and descriptions, so an unfiltered
     one could move the cursor, clear the screen or fake this tool's output.
+    Lists and dicts are cleaned in place: a response can be tens of megabytes,
+    nearly all of it already safe.
     """
     if isinstance(value, str):
         if _UNSAFE_TEXT_CHARS.search(value) is None:
@@ -177,10 +184,17 @@ def strip_control_chars(value: object) -> object:
         return _UNSAFE_TEXT_CHARS.sub(
             lambda m: " " if m[0].isspace() else "", ANSI_ESCAPE.sub("", value)
         )
-    if isinstance(value, list):
-        return [strip_control_chars(v) for v in value]
+    items: Iterable[tuple[Any, object]]
     if isinstance(value, dict):
-        return {k: strip_control_chars(v) for k, v in value.items()}
+        items = value.items()
+    elif isinstance(value, list):
+        items = enumerate(value)
+    else:
+        return value
+    for key, item in items:
+        # No unsafe character is printable, and this is far cheaper than a call.
+        if not (isinstance(item, str) and item.isprintable()):
+            value[key] = strip_control_chars(item)
     return value
 
 
@@ -416,7 +430,7 @@ def split_command(command: str) -> list[str]:
         return [whole]
     if os.name != "nt":
         return shlex.split(command)
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=False)
+    lexer = shlex.shlex(command, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     lexer.escape = ""
@@ -849,8 +863,7 @@ def filter_versions(
     )
     parsed_floor = parse_version(newer_than) if newer_than else None
 
-    selected: list[ExtensionVersion] = []
-    exact_builds: set[str] = set()
+    selected: list[tuple[str, ExtensionVersion]] = []
     for ver_obj in ordered:
         version_str = ver_obj["version"]
         if parsed_floor is not None and parse_version(version_str) <= parsed_floor:
@@ -869,16 +882,12 @@ def filter_versions(
                 continue
         ver_platform = ver_obj.get("targetPlatform")
         build = "universal" if ver_platform is None else str(ver_platform).lower()
-        if build == platform:
-            exact_builds.add(version_str)
         if build in ("universal", platform):
-            selected.append(ver_obj)
+            selected.append((build, ver_obj))
 
+    exact = {v["version"] for build, v in selected if build == platform}
     return [
-        v
-        for v in selected
-        if v["version"] not in exact_builds
-        or str(v.get("targetPlatform") or "universal").lower() == platform
+        v for build, v in selected if build == platform or v["version"] not in exact
     ]
 
 
@@ -1067,7 +1076,8 @@ def write_cache_atomically(cache_file: str, payload: object) -> None:
     replaced = False
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+            # Not json.dump: only dumps uses the C encoder, several times faster.
+            f.write(json.dumps(payload))
         os.replace(tmp_path, cache_file)
         replaced = True
     except OSError:
@@ -1350,6 +1360,14 @@ def coerce_config_value(val: object, expected_type: type) -> TomlValue:
     raise ValueError(f"expected a string, got {val!r}")
 
 
+def coerce_config_option(norm_key: str, val: object, expected_type: type) -> TomlValue:
+    """coerce_config_value, plus the format of options that hold an age."""
+    coerced = coerce_config_value(val, expected_type)
+    if norm_key in ("min_release_age", "vsix_cache_max_age"):
+        parse_age_threshold(coerced)
+    return coerced
+
+
 def validate_config_value(
     display_key: str, norm_key: str, val: object, expected_type: type
 ) -> TomlValue:
@@ -1360,10 +1378,7 @@ def validate_config_value(
     by hand.
     """
     try:
-        coerced = coerce_config_value(val, expected_type)
-        if norm_key in ("min_release_age", "vsix_cache_max_age"):
-            parse_age_threshold(coerced)
-        return coerced
+        return coerce_config_option(norm_key, val, expected_type)
     except ValueError as e:
         print(
             f"{Colors.RED}Error: Invalid value for '{display_key}': {str(e).rstrip('.')}.{Colors.ENDC}",
@@ -1460,13 +1475,12 @@ def load_config() -> dict[str, object]:
         ext_id_lower = str(ext_id).strip().lower()
         norm_ext_cfg: dict[str, object] = {}
 
-        nested = [k for k, v in ext_data.items() if isinstance(v, dict)]
         valid_id = is_valid_extension_id(ext_id_lower)
-        if not valid_id and not nested:
+        if not valid_id and not any(isinstance(v, dict) for v in ext_data.values()):
             warn_ext(f"Invalid extension ID '{ext_id}'")
 
         for key, val in ext_data.items():
-            if not valid_id and key in nested:
+            if not valid_id and isinstance(val, dict):
                 # TOML reads an unquoted [extensions.pub.name] as nested tables.
                 warn_ext(f'Unquoted extension ID (write [extensions."{ext_id}.{key}"])')
                 continue
@@ -1475,10 +1489,9 @@ def load_config() -> dict[str, object]:
                 warn_ext(f"Unknown option '{key}' for extension '{ext_id}'")
                 continue
             try:
-                coerced = coerce_config_value(val, EXT_OPTION_TYPES[norm_key])
-                if norm_key == "min_release_age":
-                    parse_age_threshold(coerced)
-                norm_ext_cfg[norm_key] = coerced
+                norm_ext_cfg[norm_key] = coerce_config_option(
+                    norm_key, val, EXT_OPTION_TYPES[norm_key]
+                )
             except ValueError as e:
                 warn_ext(
                     f"Invalid value for 'extensions.{ext_id}.{key}' ({str(e).rstrip('.')})"
@@ -1565,28 +1578,19 @@ def resolve_option(
     return default
 
 
-def resolve_open_vsx(args: object, config: Mapping[str, object]) -> bool:
-    """Whether Open VSX is selected.
-
-    A --service-url on the command line overrides open_vsx from the config.
-    """
-    cli_open_vsx = getattr(args, "open_vsx", None) if args else None
-    if not cli_open_vsx and args and getattr(args, "service_url", None) is not None:
-        return False
-    return bool(resolve_option(cli_open_vsx, config, "open_vsx", False))
+def configured_gallery(config: Mapping[str, object]) -> str:
+    """The gallery URL a config selects, leaving command-line flags aside."""
+    if config.get("open_vsx"):
+        return OPEN_VSX_SERVICE_URL
+    return str(resolve_option(None, config, "service_url", DEFAULT_SERVICE_URL))
 
 
 def resolve_service_url(args: object, config: Mapping[str, object]) -> str:
-    if resolve_open_vsx(args, config):
+    """The gallery to use: --open-vsx, then --service-url, then the config."""
+    if getattr(args, "open_vsx", None):
         return OPEN_VSX_SERVICE_URL
-    url: str = str(
-        resolve_option(
-            getattr(args, "service_url", None) if args else None,
-            config,
-            "service_url",
-            DEFAULT_SERVICE_URL,
-        )
-    ).rstrip("/")
+    cli_url = getattr(args, "service_url", None)
+    url = str(configured_gallery(config) if cli_url is None else cli_url).rstrip("/")
     if url.lower().startswith("http://"):
         console_print(
             f"{Colors.YELLOW}Warning: Service URL '{url}' uses insecure HTTP; extension metadata and downloads could be tampered with in transit.{Colors.ENDC}",
@@ -2575,37 +2579,27 @@ def resolve_open_vsx_token(
 TOKEN_GALLERY_KEY = "_open_vsx_token_gallery"
 
 
-def configured_gallery(config: Mapping[str, object]) -> str:
-    """The gallery URL a config selects, leaving command-line flags aside."""
-    if config.get("open_vsx"):
-        return OPEN_VSX_SERVICE_URL
-    return str(config.get("service_url") or DEFAULT_SERVICE_URL)
-
-
 def resolve_token_for_service(
     service_url: str,
     args: object = None,
     config: Mapping[str, object] | None = None,
 ) -> str | None:
-    config = config or {}
-    open_vsx = resolve_open_vsx(args, config)
-    has_cli_token = (
-        hasattr(args, "open_vsx_token")
-        and getattr(args, "open_vsx_token", None) is not None
-    )
-    has_cfg_token = bool(config.get("open_vsx_token"))
-    if is_open_vsx_url(service_url) or open_vsx:
+    if is_open_vsx_url(service_url):
+        return resolve_open_vsx_token(args, config)
+    # A token also covers self-hosted Open VSX registries, whose URLs this tool
+    # cannot recognize - but never Microsoft's Marketplace, which would otherwise
+    # be handed the credential simply because one happens to be set.
+    if is_marketplace_url(service_url):
+        return None
+    if getattr(args, "open_vsx_token", None) is not None:
         return resolve_open_vsx_token(args, config)
     # The configured token belongs to the gallery configured alongside it. One
     # named by --service-url or by a single installation must not receive it.
-    if not has_cli_token and url_origin(service_url) != url_origin(
-        str(config.get(TOKEN_GALLERY_KEY) or configured_gallery(config))
+    config = config or {}
+    token_gallery = str(config.get(TOKEN_GALLERY_KEY, configured_gallery(config)))
+    if config.get("open_vsx_token") and url_origin(service_url) == url_origin(
+        token_gallery
     ):
-        return None
-    # A configured token also covers self-hosted Open VSX registries, whose URLs
-    # this tool cannot recognize - but never Microsoft's Marketplace, which would
-    # otherwise be handed the credential simply because one happens to be set.
-    if (has_cli_token or has_cfg_token) and not is_marketplace_url(service_url):
         return resolve_open_vsx_token(args, config)
     return None
 
@@ -3200,13 +3194,6 @@ def query_marketplace_extensions(
     if failed_ids is not None:
         failed_ids.extend(batch_failed)
     return extension_map
-
-
-def report_unchecked(ext_ids: Sequence[str]) -> None:
-    print(
-        f"{Colors.RED}✗ Could not check {len(ext_ids)} extension(s) on the extension gallery: {', '.join(ext_ids)}{Colors.ENDC}",
-        file=sys.stderr,
-    )
 
 
 def query_marketplace_search(
@@ -4184,12 +4171,9 @@ def download_vsix(
     # Redirects are handled by _AuthStrippingRedirectHandler; this covers the
     # first hop.
     origin = url_origin(url)
-    if token and not (
-        origin is not None
-        and (
-            (origin[0] == "https" and is_open_vsx_url(url))
-            or (origin[1] and origin == url_origin(service_url or ""))
-        )
+    if origin is None or not (
+        (origin[0] == "https" and is_open_vsx_url(url))
+        or (origin[1] and origin == url_origin(service_url or ""))
     ):
         token = None
 
@@ -4674,7 +4658,7 @@ def _run_install_plans(plans: Sequence[_ExecutionPlan], labelled: bool) -> list[
             # The next run would take the pins VS Code just set for the user's
             # own choice, so undo them for what was installed. After a second
             # Ctrl-C an install may still hold the lock: do not wait for it.
-            timeout = 1 if isinstance(e, KeyboardInterrupt) else -1
+            timeout = INTERRUPT_LOCK_TIMEOUT if isinstance(e, KeyboardInterrupt) else -1
             if ext_dir_lock.acquire(timeout=timeout):
                 try:
                     restore()
@@ -5151,40 +5135,44 @@ def _discard_unplanned_targets(
             discard_download_dir(dl_target.directory, dl_target.is_private_temp)
 
 
-class SkippedChecks(NamedTuple):
+class UncheckedExtensions(NamedTuple):
     """Installed extensions an update check could not say anything about."""
 
-    ignored: list[str]
-    missing: list[str]
+    failed: list[str]  # their gallery query failed
+    missing: list[str]  # not on the gallery
+    ignored: list[str]  # excluded by an `ignore` rule
 
 
-def report_skipped_checks(skipped: SkippedChecks, named: bool) -> None:
+def report_unchecked(unchecked: UncheckedExtensions, named: bool) -> None:
     """Name the extensions that were not compared with the gallery.
 
     An `ignore` rule is the user's own choice, so it is only worth repeating
     when they asked about particular extensions.
     """
-    if skipped.missing:
+    if unchecked.failed:
         print(
-            f"{Colors.YELLOW}Not on the extension gallery, so not checked: {', '.join(skipped.missing)}{Colors.ENDC}",
+            f"{Colors.RED}✗ Could not check {len(unchecked.failed)} extension(s) on the extension gallery: {', '.join(unchecked.failed)}{Colors.ENDC}",
             file=sys.stderr,
         )
-    if named and skipped.ignored:
+    if unchecked.missing:
         print(
-            f"{Colors.YELLOW}Ignored by your configuration, so not checked: {', '.join(skipped.ignored)}{Colors.ENDC}",
+            f"{Colors.YELLOW}Not on the extension gallery, so not checked: {', '.join(unchecked.missing)}{Colors.ENDC}",
+            file=sys.stderr,
+        )
+    if named and unchecked.ignored:
+        print(
+            f"{Colors.YELLOW}Ignored by your configuration, so not checked: {', '.join(unchecked.ignored)}{Colors.ENDC}",
             file=sys.stderr,
         )
 
 
-def print_no_updates(
-    total: int, unchecked: Sequence[str], skipped: SkippedChecks, named: bool
-) -> None:
+def print_no_updates(total: int, unchecked: UncheckedExtensions, named: bool) -> None:
     """Say that nothing needs updating, without claiming more than was checked."""
-    if unchecked:
+    if unchecked.failed:
         print("No updates for the extensions that could be checked.")
-    elif total and len(skipped.ignored) + len(skipped.missing) >= total:
+    elif total and len(unchecked.ignored) + len(unchecked.missing) >= total:
         print("No extensions were checked for updates.")
-    elif skipped.missing or (named and skipped.ignored):
+    elif unchecked.missing or (named and unchecked.ignored):
         print(f"{Colors.GREEN}All other extensions are up to date!{Colors.ENDC}")
     else:
         print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
@@ -5201,16 +5189,12 @@ def check_updates(
     cli_min_release_age_override: bool = False,
     service_url: str = DEFAULT_SERVICE_URL,
     token: str | None = None,
-    unchecked: list[str] | None = None,
-    skipped: SkippedChecks | None = None,
+    unchecked: UncheckedExtensions | None = None,
 ) -> list[UpdateInfo]:
     """List available updates.
 
-    With skipped, extensions left out by an `ignore` rule or absent from the
-    gallery are appended there.
-
-    With unchecked, extensions whose gallery batch failed are appended there
-    and the others are still checked; if none could be checked it raises
+    With unchecked, extensions that could not be compared are appended there and
+    the others are still checked; if every gallery query failed it raises
     GalleryQueryError, like a call without it does for any failure.
     """
     ext_ids = list(installed_exts.keys())
@@ -5222,8 +5206,8 @@ def check_updates(
             and entry_cfg.get("ignore", False)
         }
         ext_ids = [eid for eid in ext_ids if eid not in ignored]
-        if skipped is not None:
-            skipped.ignored.extend(sorted(ignored))
+        if unchecked is not None:
+            unchecked.ignored.extend(sorted(ignored))
 
     failed: list[str] = []
     marketplace_data = query_marketplace_extensions(
@@ -5236,12 +5220,8 @@ def check_updates(
     if failed and len(failed) == len(ext_ids):
         raise GalleryQueryError(f"Could not query extension gallery at {service_url}.")
     if unchecked is not None:
-        unchecked.extend(failed)
-    if skipped is not None:
-        answered = {eid.lower() for eid in (*marketplace_data, *failed)}
-        skipped.missing.extend(
-            sorted(eid for eid in ext_ids if eid.lower() not in answered)
-        )
+        unchecked.failed.extend(failed)
+        unchecked.missing.extend(sorted({*ext_ids} - {*marketplace_data, *failed}))
     updates: list[UpdateInfo] = []
 
     for full_id, ext in marketplace_data.items():
@@ -5638,26 +5618,24 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
         bool,
         dict[str, str],
         list[UpdateInfo],
-        list[str],
-        SkippedChecks,
+        UncheckedExtensions,
         list[tuple[str, bool]],
         BaseException | None,
     ]:
         ctx = ExecutionContext(args, target.config)
-        unchecked: list[str] = []
-        skipped = SkippedChecks([], [])
+        unchecked = UncheckedExtensions([], [], [])
         target_notices: list[tuple[str, bool]] = []
         try:
             installed_exts = _prefetch_installed_and_version(ctx)
             had_installed = bool(installed_exts)
             if not had_installed:
-                return ctx, False, {}, [], unchecked, skipped, target_notices, None
+                return ctx, False, {}, [], unchecked, target_notices, None
             if target_specs:
                 installed_exts = resolve_installed_targets(
                     target_specs, installed_exts, notices=target_notices
                 )
                 if not installed_exts:
-                    return ctx, True, {}, [], unchecked, skipped, target_notices, None
+                    return ctx, True, {}, [], unchecked, target_notices, None
             updates = check_updates(
                 installed_exts,
                 ctx.target_platform,
@@ -5672,7 +5650,6 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 service_url=ctx.service_url,
                 token=ctx.token,
                 unchecked=unchecked,
-                skipped=skipped,
             )
             return (
                 ctx,
@@ -5680,14 +5657,13 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 installed_exts,
                 updates,
                 unchecked,
-                skipped,
                 target_notices,
                 None,
             )
         except (GalleryQueryError, SystemExit) as e:
             if isinstance(e, SystemExit) and e.code in (0, None):
                 raise
-            return ctx, False, {}, [], unchecked, skipped, target_notices, e
+            return ctx, False, {}, [], unchecked, target_notices, e
 
     print(f"{Colors.BLUE}Fetching installed VS Code extensions...{Colors.ENDC}")
     with _gallery_session() as session:
@@ -5706,7 +5682,6 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 installed_exts,
                 updates,
                 unchecked,
-                skipped,
                 target_notices,
                 err,
             ) = result
@@ -5731,13 +5706,12 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 f"{Colors.BLUE}Checked updates (including pre-releases: {ctx.include_prerelease}).{Colors.ENDC}"
             )
             print()
-            if unchecked:
-                report_unchecked(unchecked)
+            report_unchecked(unchecked, named=bool(target_specs))
+            if unchecked.failed:
                 failed_targets.append(label)
-            report_skipped_checks(skipped, named=bool(target_specs))
             if not updates:
                 print_no_updates(
-                    len(installed_exts), unchecked, skipped, named=bool(target_specs)
+                    len(installed_exts), unchecked, named=bool(target_specs)
                 )
                 continue
 
@@ -5844,7 +5818,7 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                     jobs=jobs,
                     auto_updating=auto_updating,
                     pre_failures=[],
-                    unchecked=unchecked,
+                    unchecked=unchecked.failed,
                     error_verb="update",
                 )
             )
@@ -6055,14 +6029,11 @@ def _print_outdated_results(
     args: argparse.Namespace,
     ext_items: Sequence[tuple[str, str]],
     updates: Sequence[UpdateInfo],
-    unchecked: Sequence[str],
-    skipped: SkippedChecks,
+    unchecked: UncheckedExtensions,
 ) -> None:
     named = bool(args.query)
     total = len(ext_items)
-    if unchecked:
-        report_unchecked(unchecked)
-    report_skipped_checks(skipped, named)
+    report_unchecked(unchecked, named)
     update_ids = {u["id"]: u for u in updates}
     ext_items = [item for item in ext_items if item[0] in update_ids]
 
@@ -6072,7 +6043,7 @@ def _print_outdated_results(
         return
 
     if not ext_items:
-        print_no_updates(total, unchecked, skipped, named)
+        print_no_updates(total, unchecked, named)
         return
 
     print(
@@ -6097,20 +6068,18 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         bool,
         list[tuple[str, str]],
         list[UpdateInfo],
-        list[str],
-        SkippedChecks,
+        UncheckedExtensions,
         BaseException | None,
     ]:
         ctx = ExecutionContext(args, target.config)
-        unchecked: list[str] = []
-        skipped = SkippedChecks([], [])
+        unchecked = UncheckedExtensions([], [], [])
         try:
             if args.outdated:
                 installed_exts = _prefetch_installed_and_version(ctx)
             else:
                 installed_exts = get_installed_extensions(ctx.code_binary)
             if not installed_exts:
-                return False, [], [], unchecked, skipped, None
+                return False, [], [], unchecked, None
             ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
             if args.query:
                 q = args.query.strip().lower()
@@ -6132,13 +6101,12 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
                     service_url=ctx.service_url,
                     token=ctx.token,
                     unchecked=unchecked,
-                    skipped=skipped,
                 )
-            return True, ext_items, updates, unchecked, skipped, None
+            return True, ext_items, updates, unchecked, None
         except (GalleryQueryError, SystemExit) as e:
             if isinstance(e, SystemExit) and e.code in (0, None):
                 raise
-            return False, [], [], unchecked, skipped, e
+            return False, [], [], unchecked, e
 
     with _gallery_session() as session:
         fetched = _run_parallel_fetch(targets, fetch_target, session=session)
@@ -6148,15 +6116,14 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         failed_targets: list[str] = []
         for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
             label = _installation_label(target, idx)
-            _has_installed, ext_items, updates, unchecked, skipped, err = result
+            _has_installed, ext_items, updates, unchecked, err = result
             if err is not None:
                 _record_target_error(err, label, labelled, failed_targets)
                 continue
             if args.outdated:
-                if unchecked:
-                    report_unchecked(unchecked)
+                report_unchecked(unchecked, named=bool(args.query))
+                if unchecked.failed:
                     failed_targets.append(label)
-                report_skipped_checks(skipped, named=bool(args.query))
                 update_ids = {u["id"] for u in updates}
                 collected.update(item[0] for item in ext_items if item[0] in update_ids)
             else:
@@ -6171,7 +6138,7 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
         print_installation_header(target, idx, len(targets))
         label = _installation_label(target, idx)
-        has_installed, ext_items, updates, unchecked, skipped, err = result
+        has_installed, ext_items, updates, unchecked, err = result
         if err is not None:
             _record_target_error(err, label, labelled, failed_targets)
             continue
@@ -6179,8 +6146,8 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
             print("No extensions found installed.")
             continue
         if args.outdated:
-            _print_outdated_results(args, ext_items, updates, unchecked, skipped)
-            if unchecked:
+            _print_outdated_results(args, ext_items, updates, unchecked)
+            if unchecked.failed:
                 failed_targets.append(label)
             continue
         print(
