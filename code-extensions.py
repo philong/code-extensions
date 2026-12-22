@@ -7246,7 +7246,9 @@ _code_extensions() {
         args)
             case $words[1] in
                 @@ALIASES:config@@)
-                    _values 'config action' $config_actions
+                    # Not _values: it reads 'name:summary' as an option taking
+                    # a value and would insert 'name='.
+                    _describe -t actions 'config action' config_actions
                     ;;
                 @@ALIASES:completion@@)
                     _values 'shell' $shells
@@ -7287,7 +7289,14 @@ _code_extensions() {
     esac
 }
 
-_code_extensions "$@"
+if [[ $zsh_eval_context[-1] == (loadautofunc|shfunc) ]]; then
+    # Autoloaded from fpath: this file is the completion function's body, run
+    # as loadautofunc on the first call and as shfunc on every later one.
+    _code_extensions "$@"
+else
+    # Run through eval or source: register the function for later.
+    compdef _code_extensions code-extensions
+fi
 """
 
 ZSH_COMPLETION_SCRIPT = _render_completion(
@@ -7313,12 +7322,15 @@ Register-ArgumentCompleter -Native -CommandName 'code-extensions' -ScriptBlock {
 
     $commandElements = $commandAst.CommandElements
     $command = $commandElements[1].Value
+    # After a space the word being completed is empty and has no element yet.
+    $position = $commandElements.Count
+    if (-not $wordToComplete) { $position++ }
 
     $subcommands = @@PS_COMMANDS@@
     $configActions = @@PS_CONFIG_ACTIONS@@
     $shells = @@PS_SHELLS@@
 
-    if ($commandElements.Count -eq 2) {
+    if ($position -eq 2) {
         $subcommands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
         }
@@ -7327,14 +7339,14 @@ Register-ArgumentCompleter -Native -CommandName 'code-extensions' -ScriptBlock {
 
     switch ($command) {
         { $_ -in @@ALIASES:config@@ } {
-            if ($commandElements.Count -eq 3) {
+            if ($position -eq 3) {
                 $configActions | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }
             }
         }
         { $_ -in @@ALIASES:completion@@ } {
-            if ($commandElements.Count -eq 3) {
+            if ($position -eq 3) {
                 $shells | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
                     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
                 }

@@ -193,7 +193,7 @@ code-extensions completion fish | source
 # Bash shell (add to ~/.bashrc)
 eval "$(code-extensions completion bash)"
 
-# Zsh shell (add to ~/.zshrc)
+# Zsh shell (add to ~/.zshrc, after compinit)
 eval "$(code-extensions completion zsh)"
 
 # PowerShell (add to $PROFILE)

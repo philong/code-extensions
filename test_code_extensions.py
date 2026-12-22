@@ -8112,5 +8112,64 @@ class TestInterruptKeepsAutoUpdate(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+class TestCompletionScriptSetup(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+    def test_zsh_eval_registers_the_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            script = os.path.join(tmp_dir, "completion.zsh")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(ce.ZSH_COMPLETION_SCRIPT)
+            result = subprocess.run(
+                [
+                    "zsh",
+                    "-f",
+                    "-c",
+                    (
+                        "autoload -Uz compinit; compinit -u -D; "
+                        'eval "$(<$1)"; print -r -- "$_comps[code-extensions]"'
+                    ),
+                    "zsh",
+                    script,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.strip(), "_code_extensions")
+
+    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
+    def test_zsh_autoloaded_file_completes_on_every_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            script = os.path.join(tmp_dir, "_code-extensions")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(ce.ZSH_COMPLETION_SCRIPT)
+            result = subprocess.run(
+                [
+                    "zsh",
+                    "-f",
+                    "-c",
+                    (
+                        "fpath=($1 $fpath); autoload -Uz _code-extensions; "
+                        "_arguments() { print completed }; "
+                        "compdef() { print registered }; "
+                        "repeat 3 _code-extensions"
+                    ),
+                    "zsh",
+                    tmp_dir,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.split(), ["completed"] * 3)
+
+    def test_powershell_counts_the_empty_word_after_a_space(self) -> None:
+        script = ce.POWERSHELL_COMPLETION_SCRIPT
+        self.assertIn("if (-not $wordToComplete) { $position++ }", script)
+        self.assertNotIn("$commandElements.Count -eq", script)
+
+
 if __name__ == "__main__":
     unittest.main()
