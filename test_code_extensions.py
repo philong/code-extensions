@@ -7702,6 +7702,58 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
         self.assertEqual(updates[0]["latest_release_date"], "")
 
 
+class TestUncheckedExtensionsAreReported(unittest.TestCase):
+    gallery: ClassVar[dict[str, Any]] = {
+        "pub.ok": {
+            "publisher": {"publisherName": "pub"},
+            "extensionName": "ok",
+            "versions": [{"version": "1.0.0"}],
+        }
+    }
+
+    def run_cli(self, *argv: str) -> tuple[str, str]:
+        config = {"extensions": {"pub.ignored": {"ignore": True}}}
+        installed = dict.fromkeys(("pub.ok", "pub.gone", "pub.ignored"), "1.0.0")
+        with (
+            patch.object(sys, "argv", ["code-extensions", *argv]),
+            patch.object(ce, "load_config", return_value=config),
+            patch.object(ce, "get_installed_extensions", return_value=installed),
+            patch.object(ce, "get_vscode_version", return_value="1.90.0"),
+            patch.object(ce, "query_marketplace_extensions", return_value=self.gallery),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            ce.main()
+        return out.getvalue(), err.getvalue()
+
+    def test_missing_extensions_are_named(self) -> None:
+        for argv in (["update", "-y"], ["list", "--outdated"]):
+            with self.subTest(argv=argv):
+                out, err = self.run_cli(*argv)
+                self.assertIn("All other extensions are up to date", out)
+                self.assertIn("pub.gone", err)
+                self.assertNotIn("pub.ignored", err)
+
+    def test_named_extensions_never_read_as_up_to_date(self) -> None:
+        for name in ("pub.gone", "pub.ignored"):
+            for argv in (["update", "-y", name], ["list", "--outdated", name]):
+                with self.subTest(argv=argv):
+                    out, err = self.run_cli(*argv)
+                    self.assertNotIn("up to date", out)
+                    self.assertIn(name, err)
+
+    def test_quiet_output_stays_clean(self) -> None:
+        out, err = self.run_cli("list", "--outdated", "-q")
+        self.assertEqual(out, "")
+        self.assertIn("pub.gone", err)
+
+    def test_quiet_search_without_results_prints_nothing_on_stdout(self) -> None:
+        with patch.object(ce, "query_marketplace_search", return_value=[]):
+            out, err = self.run_cli("search", "typo", "-q")
+        self.assertEqual(out, "")
+        self.assertIn("No extensions found", err)
+
+
 class TestForceDoesNotDowngrade(unittest.TestCase):
     OLD = "2020-01-01T00:00:00Z"
     FRESH = datetime.datetime.now(datetime.UTC).isoformat()

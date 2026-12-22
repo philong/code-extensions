@@ -5075,6 +5075,45 @@ def _discard_unplanned_targets(
             discard_download_dir(dl_target.directory, dl_target.is_private_temp)
 
 
+class SkippedChecks(NamedTuple):
+    """Installed extensions an update check could not say anything about."""
+
+    ignored: list[str]
+    missing: list[str]
+
+
+def report_skipped_checks(skipped: SkippedChecks, named: bool) -> None:
+    """Name the extensions that were not compared with the gallery.
+
+    An `ignore` rule is the user's own choice, so it is only worth repeating
+    when they asked about particular extensions.
+    """
+    if skipped.missing:
+        print(
+            f"{Colors.YELLOW}Not on the extension gallery, so not checked: {', '.join(skipped.missing)}{Colors.ENDC}",
+            file=sys.stderr,
+        )
+    if named and skipped.ignored:
+        print(
+            f"{Colors.YELLOW}Ignored by your configuration, so not checked: {', '.join(skipped.ignored)}{Colors.ENDC}",
+            file=sys.stderr,
+        )
+
+
+def print_no_updates(
+    total: int, unchecked: Sequence[str], skipped: SkippedChecks, named: bool
+) -> None:
+    """Say that nothing needs updating, without claiming more than was checked."""
+    if unchecked:
+        print("No updates for the extensions that could be checked.")
+    elif total and len(skipped.ignored) + len(skipped.missing) >= total:
+        print("No extensions were checked for updates.")
+    elif skipped.missing or (named and skipped.ignored):
+        print(f"{Colors.GREEN}All other extensions are up to date!{Colors.ENDC}")
+    else:
+        print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
+
+
 def check_updates(
     installed_exts: Mapping[str, str],
     target_platform: str,
@@ -5087,8 +5126,12 @@ def check_updates(
     service_url: str = DEFAULT_SERVICE_URL,
     token: str | None = None,
     unchecked: list[str] | None = None,
+    skipped: SkippedChecks | None = None,
 ) -> list[UpdateInfo]:
     """List available updates.
+
+    With skipped, extensions left out by an `ignore` rule or absent from the
+    gallery are appended there.
 
     With unchecked, extensions whose gallery batch failed are appended there
     and the others are still checked; if none could be checked it raises
@@ -5096,14 +5139,15 @@ def check_updates(
     """
     ext_ids = list(installed_exts.keys())
     if extensions_config:
-        ext_ids = [
+        ignored = {
             eid
             for eid in ext_ids
-            if not (
-                isinstance(entry_cfg := extensions_config.get(eid.lower()), dict)
-                and entry_cfg.get("ignore", False)
-            )
-        ]
+            if isinstance(entry_cfg := extensions_config.get(eid.lower()), dict)
+            and entry_cfg.get("ignore", False)
+        }
+        ext_ids = [eid for eid in ext_ids if eid not in ignored]
+        if skipped is not None:
+            skipped.ignored.extend(sorted(ignored))
 
     failed: list[str] = []
     marketplace_data = query_marketplace_extensions(
@@ -5117,6 +5161,11 @@ def check_updates(
         raise GalleryQueryError(f"Could not query extension gallery at {service_url}.")
     if unchecked is not None:
         unchecked.extend(failed)
+    if skipped is not None:
+        answered = {eid.lower() for eid in (*marketplace_data, *failed)}
+        skipped.missing.extend(
+            sorted(eid for eid in ext_ids if eid.lower() not in answered)
+        )
     updates: list[UpdateInfo] = []
 
     for full_id, ext in marketplace_data.items():
@@ -5514,23 +5563,25 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
         dict[str, str],
         list[UpdateInfo],
         list[str],
+        SkippedChecks,
         list[tuple[str, bool]],
         BaseException | None,
     ]:
         ctx = ExecutionContext(args, target.config)
         unchecked: list[str] = []
+        skipped = SkippedChecks([], [])
         target_notices: list[tuple[str, bool]] = []
         try:
             installed_exts = _prefetch_installed_and_version(ctx)
             had_installed = bool(installed_exts)
             if not had_installed:
-                return ctx, False, {}, [], unchecked, target_notices, None
+                return ctx, False, {}, [], unchecked, skipped, target_notices, None
             if target_specs:
                 installed_exts = resolve_installed_targets(
                     target_specs, installed_exts, notices=target_notices
                 )
                 if not installed_exts:
-                    return ctx, True, {}, [], unchecked, target_notices, None
+                    return ctx, True, {}, [], unchecked, skipped, target_notices, None
             updates = check_updates(
                 installed_exts,
                 ctx.target_platform,
@@ -5545,12 +5596,22 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 service_url=ctx.service_url,
                 token=ctx.token,
                 unchecked=unchecked,
+                skipped=skipped,
             )
-            return ctx, True, installed_exts, updates, unchecked, target_notices, None
+            return (
+                ctx,
+                True,
+                installed_exts,
+                updates,
+                unchecked,
+                skipped,
+                target_notices,
+                None,
+            )
         except (GalleryQueryError, SystemExit) as e:
             if isinstance(e, SystemExit) and e.code in (0, None):
                 raise
-            return ctx, False, {}, [], unchecked, target_notices, e
+            return ctx, False, {}, [], unchecked, skipped, target_notices, e
 
     print(f"{Colors.BLUE}Fetching installed VS Code extensions...{Colors.ENDC}")
     with _gallery_session() as session:
@@ -5569,6 +5630,7 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
                 installed_exts,
                 updates,
                 unchecked,
+                skipped,
                 target_notices,
                 err,
             ) = result
@@ -5596,11 +5658,11 @@ def handle_update(args: argparse.Namespace, config: Mapping[str, object]) -> Non
             if unchecked:
                 report_unchecked(unchecked)
                 failed_targets.append(label)
+            report_skipped_checks(skipped, named=bool(target_specs))
             if not updates:
-                if unchecked:
-                    print("No updates for the extensions that could be checked.")
-                else:
-                    print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
+                print_no_updates(
+                    len(installed_exts), unchecked, skipped, named=bool(target_specs)
+                )
                 continue
 
             if ctx.yes:
@@ -5918,9 +5980,13 @@ def _print_outdated_results(
     ext_items: Sequence[tuple[str, str]],
     updates: Sequence[UpdateInfo],
     unchecked: Sequence[str],
+    skipped: SkippedChecks,
 ) -> None:
+    named = bool(args.query)
+    total = len(ext_items)
     if unchecked:
         report_unchecked(unchecked)
+    report_skipped_checks(skipped, named)
     update_ids = {u["id"]: u for u in updates}
     ext_items = [item for item in ext_items if item[0] in update_ids]
 
@@ -5930,10 +5996,7 @@ def _print_outdated_results(
         return
 
     if not ext_items:
-        if unchecked:
-            print("No updates for the extensions that could be checked.")
-        else:
-            print(f"{Colors.GREEN}All extensions are up to date!{Colors.ENDC}")
+        print_no_updates(total, unchecked, skipped, named)
         return
 
     print(
@@ -5959,17 +6022,19 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         list[tuple[str, str]],
         list[UpdateInfo],
         list[str],
+        SkippedChecks,
         BaseException | None,
     ]:
         ctx = ExecutionContext(args, target.config)
         unchecked: list[str] = []
+        skipped = SkippedChecks([], [])
         try:
             if args.outdated:
                 installed_exts = _prefetch_installed_and_version(ctx)
             else:
                 installed_exts = get_installed_extensions(ctx.code_binary)
             if not installed_exts:
-                return False, [], [], unchecked, None
+                return False, [], [], unchecked, skipped, None
             ext_items = sorted(installed_exts.items(), key=lambda x: x[0])
             if args.query:
                 q = args.query.strip().lower()
@@ -5991,12 +6056,13 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
                     service_url=ctx.service_url,
                     token=ctx.token,
                     unchecked=unchecked,
+                    skipped=skipped,
                 )
-            return True, ext_items, updates, unchecked, None
+            return True, ext_items, updates, unchecked, skipped, None
         except (GalleryQueryError, SystemExit) as e:
             if isinstance(e, SystemExit) and e.code in (0, None):
                 raise
-            return False, [], [], unchecked, e
+            return False, [], [], unchecked, skipped, e
 
     with _gallery_session() as session:
         fetched = _run_parallel_fetch(targets, fetch_target, session=session)
@@ -6006,7 +6072,7 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         failed_targets: list[str] = []
         for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
             label = _installation_label(target, idx)
-            _has_installed, ext_items, updates, unchecked, err = result
+            _has_installed, ext_items, updates, unchecked, skipped, err = result
             if err is not None:
                 _record_target_error(err, label, labelled, failed_targets)
                 continue
@@ -6014,6 +6080,7 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
                 if unchecked:
                     report_unchecked(unchecked)
                     failed_targets.append(label)
+                report_skipped_checks(skipped, named=bool(args.query))
                 update_ids = {u["id"] for u in updates}
                 collected.update(item[0] for item in ext_items if item[0] in update_ids)
             else:
@@ -6028,7 +6095,7 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     for idx, (target, result) in enumerate(zip(targets, fetched, strict=True)):
         print_installation_header(target, idx, len(targets))
         label = _installation_label(target, idx)
-        has_installed, ext_items, updates, unchecked, err = result
+        has_installed, ext_items, updates, unchecked, skipped, err = result
         if err is not None:
             _record_target_error(err, label, labelled, failed_targets)
             continue
@@ -6036,7 +6103,7 @@ def handle_list(args: argparse.Namespace, config: Mapping[str, object]) -> None:
             print("No extensions found installed.")
             continue
         if args.outdated:
-            _print_outdated_results(args, ext_items, updates, unchecked)
+            _print_outdated_results(args, ext_items, updates, unchecked, skipped)
             if unchecked:
                 failed_targets.append(label)
             continue
@@ -6272,7 +6339,11 @@ def handle_search(args: argparse.Namespace, config: Mapping[str, object]) -> Non
     )
 
     if not results:
-        print(f"No extensions found matching '{args.query}'.")
+        # Quiet output is piped into other commands, which expect only ids.
+        print(
+            f"No extensions found matching '{args.query}'.",
+            file=sys.stderr if args.quiet else sys.stdout,
+        )
         return
 
     # Quiet output is just the ids, so it never reaches VS Code - and it is the
