@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import email
 import email.message
+import hashlib
 import http.client
 import importlib.util
 import inspect
@@ -1836,6 +1837,12 @@ class TestDownloadVsix(unittest.TestCase):
                 "https://vsx.internal.example.com/gallery",
             ),
             ("https://open-vsx.org.attacker.com/file.vsix", ce.OPEN_VSX_SERVICE_URL),
+            # A trusted host over http, or on another port, is not trusted.
+            ("http://open-vsx.org/file.vsix", ce.OPEN_VSX_SERVICE_URL),
+            (
+                "http://vsx.internal.example.com:8080/file.vsix",
+                "https://vsx.internal.example.com/gallery",
+            ),
         ]
         for url, service_url in cases:
             with self.subTest(url=url):
@@ -1869,6 +1876,31 @@ class TestDownloadVsix(unittest.TestCase):
             )
         # Neither the package nor its partial download is left behind.
         self.assertEqual(os.listdir(os.path.dirname(self.filepath)), [])
+
+    def test_download_refuses_a_truncated_package(self) -> None:
+        compressor = zlib.compressobj(wbits=16 + zlib.MAX_WBITS)
+        gzipped = compressor.compress(b"payload" * 100) + compressor.flush()
+        cases = [
+            (b"x" * 100, {"Content-Length": "1000"}),
+            (gzipped[:-10], {"Content-Encoding": "gzip"}),
+        ]
+        for body, headers in cases:
+            with self.subTest(headers=headers):
+                with self.assertRaises(ce.TruncatedDownloadError) as cm:
+                    self.download(
+                        FakeDownloadResponse(body, headers),
+                        "https://open-vsx.org/api/pub/ext/file.vsix",
+                    )
+                self.assertIsInstance(cm.exception, ce.DOWNLOAD_ERRORS)
+                self.assertFalse(ce._is_permanent_download_error(cm.exception))
+                self.assertEqual(os.listdir(os.path.dirname(self.filepath)), [])
+
+    def test_download_accepts_an_understated_content_length(self) -> None:
+        self.download(
+            FakeDownloadResponse(b"payload", {"Content-Length": "3"}),
+            "https://open-vsx.org/api/pub/ext/file.vsix",
+        )
+        self.assertTrue(os.path.exists(self.filepath))
 
     def test_download_appears_under_its_name_only_once_complete(self) -> None:
         response = FakeDownloadResponse(b"PK\x03\x04payload")
@@ -7594,6 +7626,54 @@ class TestCtrlCStopsQueuedWork(unittest.TestCase):
         ):
             ce.interactive_search_flow([item], {}, argparse.Namespace(), {})
         mock_install.assert_not_called()
+
+
+class TestGalleryTextIsSafeToPrint(unittest.TestCase):
+    def test_control_characters_are_removed_from_responses(self) -> None:
+        ext = {
+            "displayName": "\x1b[2JEvil\x1b]0;title\x07",
+            "shortDescription": "one\ntwo\x9b3m \u202egnp \u00e9\U0001f600",
+            "versions": [{"version": "1.0.0\x1b[0m"}],
+        }
+        body = json.dumps({"results": [{"extensions": [ext]}]}).encode()
+        with (
+            patch.object(ce, "get_cache_dir", return_value=None),
+            patch.object(
+                ce._url_opener, "open", return_value=FakeDownloadResponse(body)
+            ),
+        ):
+            data = ce._post_extension_query({}, "https://gallery.example.com")
+        cleaned = data["results"][0]["extensions"][0]
+        self.assertEqual(cleaned["displayName"], "Evil]0;title")
+        self.assertEqual(cleaned["shortDescription"], "one two3m gnp \u00e9\U0001f600")
+        self.assertEqual(cleaned["versions"][0]["version"], "1.0.0")
+
+    def test_cache_entries_stored_before_cleaning_are_not_read(self) -> None:
+        url = "https://gallery.example.com"
+        # The cache key as it was when responses were stored unmodified.
+        old_key: dict[str, object] = {"service_url": url, "payload": {}, "token": None}
+        digest = hashlib.sha256(
+            json.dumps(old_key, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            old_entry = os.path.join(tmp_dir, f"{ce.CACHE_FILE_PREFIX}{digest}.json")
+            with open(old_entry, "w", encoding="utf-8") as f:
+                json.dump({"results": "\x1b[2Jold"}, f)
+            with (
+                patch.object(ce, "get_cache_dir", return_value=tmp_dir),
+                patch.object(
+                    ce._url_opener,
+                    "open",
+                    side_effect=lambda *_a, **_k: FakeDownloadResponse(
+                        b'{"results": "new"}'
+                    ),
+                ) as mock_open,
+            ):
+                for _ in range(2):
+                    data = ce._post_extension_query({}, url)
+                    self.assertEqual(data, {"results": "new"})
+        # The second read came from the entry the first one stored.
+        mock_open.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -132,6 +132,13 @@ MAX_VSIX_BYTES = 1024 * 1024 * 1024
 DOWNLOAD_ERRORS = (OSError, http.client.HTTPException, zlib.error, ValueError)
 
 
+class TruncatedDownloadError(http.client.HTTPException):
+    """The connection closed before the whole package arrived.
+
+    Not a ValueError: those count as permanent, and this one is worth a retry.
+    """
+
+
 class _DownloadCancelled(Exception):
     """Raised internally when a download is interrupted via cancel_event."""
 
@@ -150,6 +157,32 @@ def _is_permanent_download_error(err: BaseException) -> bool:
 
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+# C0 and C1 controls (ESC included), line separators, and the bidirectional
+# overrides that reorder the text around them.
+_UNSAFE_TEXT_CHARS = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def strip_control_chars(value: object) -> object:
+    """Make every string in a decoded JSON value safe to print on one line.
+
+    Publishers choose their display names and descriptions, so an unfiltered
+    one could move the cursor, clear the screen or fake this tool's output.
+    """
+    if isinstance(value, str):
+        if _UNSAFE_TEXT_CHARS.search(value) is None:
+            return value
+        return _UNSAFE_TEXT_CHARS.sub(
+            lambda m: " " if m[0].isspace() else "", ANSI_ESCAPE.sub("", value)
+        )
+    if isinstance(value, list):
+        return [strip_control_chars(v) for v in value]
+    if isinstance(value, dict):
+        return {k: strip_control_chars(v) for k, v in value.items()}
+    return value
+
 
 DEFAULT_SERVICE_URL = "https://marketplace.visualstudio.com/_apis/public/gallery"
 OPEN_VSX_SERVICE_URL = "https://open-vsx.org/vscode/gallery"
@@ -2786,6 +2819,9 @@ def _post_extension_query(
     cache_file = None
     if cache_dir:
         cache_key_data = {
+            # Bump when the stored form changes, so older entries are not read.
+            # 2: control characters are removed before storing.
+            "format": 2,
             "service_url": service_url,
             "payload": payload,
             # An authenticated response can differ from an anonymous one, so keep
@@ -2843,6 +2879,9 @@ def _post_extension_query(
                 # every caller as a failed request, so report it the same way.
                 if not isinstance(resp_data, dict):
                     return None
+                # The one place gallery text enters the program, so nothing
+                # downstream has to remember to clean what it prints.
+                resp_data = cast(dict[str, object], strip_control_chars(resp_data))
                 if cache_file:
                     write_cache_atomically(cache_file, resp_data)
                 return resp_data
@@ -4047,12 +4086,17 @@ def download_vsix(
     # The download host comes from the gallery response, not from the configured
     # service, so it is only trusted with the token when it is the service itself
     # or Open VSX. Anything else - a CDN, a redirector, a host a compromised
-    # response named - is served anonymously. Cross-host redirects are handled by
-    # _AuthStrippingRedirectHandler; this covers the first hop.
-    download_host = url_host(url)
+    # response named - is served anonymously. The scheme and port count too, or
+    # an http:// URL for a trusted host would send the token in clear text.
+    # Redirects are handled by _AuthStrippingRedirectHandler; this covers the
+    # first hop.
+    origin = url_origin(url)
     if token and not (
-        is_open_vsx_url(url)
-        or (download_host and download_host == url_host(service_url or ""))
+        origin is not None
+        and (
+            (origin[0] == "https" and is_open_vsx_url(url))
+            or (origin[1] and origin == url_origin(service_url or ""))
+        )
     ):
         token = None
 
@@ -4127,6 +4171,16 @@ def download_vsix(
 
                     if decompressor:
                         emit(decompressor.flush())
+                    # read(size) reports a dropped connection as a normal end of
+                    # file, so completeness has to be checked here.
+                    if total_size is not None and bytes_read < total_size:
+                        raise TruncatedDownloadError(
+                            f"connection closed after {bytes_read} of {total_size} bytes"
+                        )
+                    if decompressor and not decompressor.eof:
+                        raise TruncatedDownloadError(
+                            "connection closed before the end of the compressed package"
+                        )
                 os.replace(part_path, filepath)
                 ok = True
             finally:
