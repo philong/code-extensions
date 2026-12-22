@@ -813,9 +813,13 @@ def filter_versions(
     the version parser in one pass instead of an interpreted loop, and the early
     stop then skips the rest entirely.
 
-    The sort is stable, so several builds of one version (the per-platform
-    variants) keep the order the gallery listed them in.
+    A version can be published both for this platform and as a universal
+    fallback, which may lack the native binaries. Only the exact build is kept
+    then, so a caller cannot end up with the fallback whichever one it picks.
     """
+    if not isinstance(versions, Sequence):
+        return []
+    platform = target_platform.lower()
     # isinstance, not just a truthy 'version': this is the one gate every
     # version object passes through, so entries the gallery sent in some other
     # shape are dropped here instead of raising in each reader downstream.
@@ -827,6 +831,7 @@ def filter_versions(
     parsed_floor = parse_version(newer_than) if newer_than else None
 
     selected: list[ExtensionVersion] = []
+    exact_builds: set[str] = set()
     for ver_obj in ordered:
         version_str = ver_obj["version"]
         if parsed_floor is not None and parse_version(version_str) <= parsed_floor:
@@ -844,13 +849,25 @@ def filter_versions(
             ):
                 continue
         ver_platform = ver_obj.get("targetPlatform")
-        if ver_platform is None or ver_platform.lower() in (
-            "universal",
-            target_platform.lower(),
-        ):
+        build = "universal" if ver_platform is None else str(ver_platform).lower()
+        if build == platform:
+            exact_builds.add(version_str)
+        if build in ("universal", platform):
             selected.append(ver_obj)
 
-    return selected
+    return [
+        v
+        for v in selected
+        if v["version"] not in exact_builds
+        or str(v.get("targetPlatform") or "universal").lower() == platform
+    ]
+
+
+def release_date(ver_obj: ExtensionVersion | None) -> str:
+    """The YYYY-MM-DD a version was published, or '' when the gallery omits it."""
+    if ver_obj is None:
+        return ""
+    return str(ver_obj.get("lastUpdated") or "")[:10]
 
 
 def get_engine_constraint(version_obj: object) -> str | None:
@@ -4761,6 +4778,8 @@ def _build_install_jobs(
 
         latest_ver_obj = compatible_versions[0]
         eligible_ver_obj = first_eligible_version(compatible_versions, eff_min_age)
+        installed_ver = installed_exts.get(full_id)
+        force = getattr(args, "force", False)
 
         if req_ver:
             target_ver_obj = compatible_versions[0]
@@ -4791,6 +4810,48 @@ def _build_install_jobs(
                         f"Installing '{full_id}@{req_ver}' due to explicit version parameter."
                     )
             selected_ver_obj = target_ver_obj
+        elif (
+            force
+            and installed_ver
+            and (
+                eligible_ver_obj is None
+                or parse_version(installed_ver)
+                > parse_version(eligible_ver_obj["version"])
+            )
+        ):
+            # --force repairs an installation; it must not replace a newer
+            # version with an older one, nor get around the release age. Either
+            # takes an explicit '@version'.
+            same_version = filter_versions(
+                ext_obj.get("versions", []),
+                ctx.target_platform,
+                vscode_version=ctx.vscode_version,
+                include_prerelease=True,
+                skip_versions=skipped_versions,
+                required_version=installed_ver,
+            )
+            if not same_version:
+                reason = (
+                    "is in skip-versions"
+                    if installed_ver in skipped_versions
+                    else "has no compatible build on the extension gallery"
+                )
+                other_ver = (eligible_ver_obj or latest_ver_obj)["version"]
+                print(
+                    f"{Colors.RED}✗ Cannot re-install '{full_id}': the installed v{installed_ver} {reason}. Use '{full_id}@{other_ver}' to install v{other_ver} instead.{Colors.ENDC}",
+                    file=sys.stderr,
+                )
+                failures.append(full_id)
+                continue
+            why = (
+                f"which is newer than the latest eligible version '{eligible_ver_obj['version']}'"
+                if eligible_ver_obj
+                else f"because every version on the gallery is held back by minimum release age policy ({eff_min_age_str})"
+            )
+            print(
+                f"{Colors.YELLOW}Notice: Re-installing '{full_id}' at the installed v{installed_ver}, {why}.{Colors.ENDC}"
+            )
+            selected_ver_obj = same_version[0]
         else:
             if eligible_ver_obj:
                 selected_ver_obj = eligible_ver_obj
@@ -4821,8 +4882,6 @@ def _build_install_jobs(
                     continue
 
         target_version = selected_ver_obj["version"]
-        installed_ver = installed_exts.get(full_id)
-        force = getattr(args, "force", False)
 
         if installed_ver and not force:
             parsed_installed = parse_version(installed_ver)
@@ -5083,10 +5142,7 @@ def check_updates(
         # one, so the latest and any eligible version are both newer than it.
         eligible_ver_obj = first_eligible_version(compatible_versions, eff_min_age)
 
-        last_updated = latest_ver_obj.get("lastUpdated", "")
-        latest_release_date = (
-            last_updated[:10] if len(last_updated) >= 10 else last_updated
-        )
+        latest_release_date = release_date(latest_ver_obj)
 
         eligible_version: str | None = None
         eligible_release_date = ""
@@ -5096,10 +5152,7 @@ def check_updates(
 
         if eligible_ver_obj:
             eligible_version = eligible_ver_obj["version"]
-            el_updated = eligible_ver_obj.get("lastUpdated", "")
-            eligible_release_date = (
-                el_updated[:10] if len(el_updated) >= 10 else el_updated
-            )
+            eligible_release_date = release_date(eligible_ver_obj)
             eligible_platform = eligible_ver_obj.get("targetPlatform") or "universal"
         else:
             wait = next_eligible_wait(compatible_versions, eff_min_age)
@@ -6366,9 +6419,6 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
         eligible_ver = "incompatible"
         is_held_back = True
 
-    last_updated = latest_ver_obj.get("lastUpdated", "") if latest_ver_obj else ""
-    release_date = last_updated[:10] if len(last_updated) >= 10 else last_updated
-
     categories = ext_obj.get("categories", [])
     cat_str = (
         ", ".join(str(c) for c in categories)
@@ -6414,7 +6464,9 @@ def handle_info(args: argparse.Namespace, config: Mapping[str, object]) -> None:
     print(
         f"  {Colors.BOLD}Publisher:{Colors.ENDC}   {ident.publisher_display} ({ident.publisher})"
     )
-    print(f"  {Colors.BOLD}Latest Ver:{Colors.ENDC}  v{latest_ver} ({release_date})")
+    print(
+        f"  {Colors.BOLD}Latest Ver:{Colors.ENDC}  v{latest_ver} ({release_date(latest_ver_obj)})"
+    )
     if is_held_back:
         if eligible_ver == "incompatible":
             el_str = "none"
@@ -6737,7 +6789,8 @@ SUBCOMMAND_OPTIONS = {
         ),
         _switch(
             ("--force",),
-            "Force re-installation even if the target version is already installed",
+            "Force re-installation even if the target version is already installed "
+            "(never downgrades unless a version is given)",
             "Force re-installation",
             default=False,
         ),

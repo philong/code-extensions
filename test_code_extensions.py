@@ -233,16 +233,24 @@ class TestSemverAndEngineCompatibility(unittest.TestCase):
         )
         self.assertEqual([v["version"] for v in pinned], ["1.9.0"])
 
-    def test_filter_versions_keeps_platform_variant_order(self) -> None:
-        """Equal versions must stay in gallery order so [0] picks the same build."""
-        versions = [
-            {"version": "1.0.0", "targetPlatform": "linux-x64"},
+    def test_filter_versions_prefers_the_exact_platform_build(self) -> None:
+        """The universal fallback may lack the native binaries."""
+        exact = {"version": "1.0.0", "targetPlatform": "linux-x64"}
+        older = {"version": "0.9.0", "targetPlatform": "universal"}
+        for fallback in (
             {"version": "1.0.0", "targetPlatform": "universal"},
-        ]
-        selected = ce.filter_versions(versions, target_platform="linux-x64")
-        self.assertEqual(
-            [v["targetPlatform"] for v in selected], ["linux-x64", "universal"]
-        )
+            {"version": "1.0.0"},
+        ):
+            for versions in ([fallback, exact, older], [exact, fallback, older]):
+                with self.subTest(versions=versions):
+                    self.assertEqual(
+                        ce.filter_versions(versions, target_platform="linux-x64"),
+                        [exact, older],
+                    )
+                    self.assertEqual(
+                        ce.filter_versions(versions, target_platform="win32-x64"),
+                        [fallback, older],
+                    )
 
     def test_filter_versions_drops_entries_that_are_not_objects(self) -> None:
         """The one gate every version passes through, so readers can index."""
@@ -7674,6 +7682,120 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
                     self.assertEqual(data, {"results": "new"})
         # The second read came from the entry the first one stored.
         mock_open.assert_called_once()
+
+    def test_null_fields_do_not_abort_an_update_check(self) -> None:
+        def entry(name: str, versions: object) -> dict[str, Any]:
+            return {
+                "publisher": {"publisherName": "pub"},
+                "extensionName": name,
+                "versions": versions,
+            }
+
+        data = {
+            "pub.a": entry("a", [{"version": "2.0.0", "lastUpdated": None}]),
+            "pub.b": entry("b", None),
+            "pub.c": entry("c", [{"version": "2.0.0"}]),
+        }
+        with patch.object(ce, "query_marketplace_extensions", return_value=data):
+            updates = ce.check_updates(dict.fromkeys(data, "1.0.0"), "linux-x64")
+        self.assertEqual([u["id"] for u in updates], ["pub.a", "pub.c"])
+        self.assertEqual(updates[0]["latest_release_date"], "")
+
+
+class TestForceDoesNotDowngrade(unittest.TestCase):
+    OLD = "2020-01-01T00:00:00Z"
+    FRESH = datetime.datetime.now(datetime.UTC).isoformat()
+
+    def build(
+        self,
+        spec: tuple[str, str | None],
+        installed: str,
+        versions: list[dict[str, Any]] | None = None,
+        rules: dict[str, object] | None = None,
+    ) -> Any:
+        gallery = {
+            "a.b": {
+                "publisher": {"publisherName": "a"},
+                "extensionName": "b",
+                "versions": versions
+                or [
+                    {"version": "2.0.0", "lastUpdated": self.FRESH},
+                    {"version": "1.0.0", "lastUpdated": self.OLD},
+                ],
+            }
+        }
+        args = argparse.Namespace(
+            force=True,
+            min_release_age=None,
+            code_binary="code",
+            no_code_version_check=False,
+            yes=True,
+        )
+        with (
+            patch.object(ce, "get_vscode_version", return_value="1.90.0"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            jobs, _, failures = ce._build_install_jobs(
+                args,
+                ce.ExecutionContext(args, {"extensions": {"a.b": rules or {}}}),
+                [spec],
+                gallery,
+                [],
+                {"a.b": installed},
+                "/tmp",
+                [],
+            )
+        self.err = err.getvalue()
+        return [j.version for j in jobs], failures
+
+    def test_force_versions(self) -> None:
+        self.assertEqual(self.build(("a.b", None), "2.0.0"), (["2.0.0"], []))
+        self.assertEqual(self.build(("a.b", None), "1.0.0"), (["1.0.0"], []))
+        self.assertEqual(self.build(("a.b", "1.0.0"), "2.0.0"), (["1.0.0"], []))
+        # The installed build is gone from the gallery: say so, change nothing.
+        self.assertEqual(self.build(("a.b", None), "3.0.0"), ([], ["a.b"]))
+
+    def test_installed_version_is_kept_when_all_versions_are_held_back(self) -> None:
+        prerelease: dict[str, Any] = {
+            "version": "3.0.0",
+            "lastUpdated": self.FRESH,
+            "properties": [
+                {"key": "Microsoft.VisualStudio.Code.PreRelease", "value": "true"}
+            ],
+        }
+        versions = [prerelease, {"version": "2.0.0", "lastUpdated": self.FRESH}]
+        for installed in ("3.0.0", "2.0.0"):
+            with self.subTest(installed=installed):
+                self.assertEqual(
+                    self.build(("a.b", None), installed, versions), ([installed], [])
+                )
+        self.assertEqual(self.build(("a.b", None), "4.0.0", versions), ([], ["a.b"]))
+        self.assertIn("a.b@2.0.0", self.err)
+
+    def test_skipped_installed_version_is_not_reinstalled(self) -> None:
+        rules: dict[str, object] = {"skip_versions": ["2.0.0"]}
+        self.assertEqual(self.build(("a.b", None), "2.0.0", rules=rules), ([], ["a.b"]))
+        self.assertIn("skip-versions", self.err)
+        self.assertIn("a.b@1.0.0", self.err)
+        # Naming the version overrides the rule.
+        self.assertEqual(
+            self.build(("a.b", "2.0.0"), "2.0.0", rules=rules), (["2.0.0"], [])
+        )
+
+    def test_incompatible_installed_version_is_not_reinstalled(self) -> None:
+        versions: list[dict[str, Any]] = [
+            {
+                "version": "2.0.0",
+                "lastUpdated": self.OLD,
+                "properties": [
+                    {"key": "Microsoft.VisualStudio.Code.Engine", "value": "^1.99.0"}
+                ],
+            },
+            {"version": "1.0.0", "lastUpdated": self.OLD},
+        ]
+        self.assertEqual(self.build(("a.b", None), "2.0.0", versions), ([], ["a.b"]))
+        self.assertIn("no compatible build", self.err)
 
 
 if __name__ == "__main__":

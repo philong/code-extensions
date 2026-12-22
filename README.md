@@ -86,7 +86,7 @@ code-extensions install [extension-id...] [options]
 * `-d`, `--download-dir <path>`: Directory for downloading `.vsix` files.
 * `-y`, `--yes`: Non-interactive mode. A version pinned with `@` is installed even when it is held back by the release-age policy; an unpinned extension whose only release is held back is skipped rather than prompted for.
 * `-a`, `--min-release-age <age>`: Minimum release age threshold (e.g. `24h`, `3d`, `0`).
-* `--force`: Force re-installation even if the target version is already installed.
+* `--force`: Force re-installation even if the target version is already installed. If the installed version is newer than the latest age-eligible one, or no version is old enough, that same version is re-installed. If it cannot be (gone from the gallery, incompatible, or in `skip-versions`), nothing is changed; any other version takes an explicit `@version`.
 
 ### 2. `update` Command
 
