@@ -226,6 +226,14 @@ def url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, (parts.hostname or "").lower(), port
 
 
+def error_text(error: object) -> str:
+    """An error's message, made safe to print.
+
+    A failed request's message quotes the server's own reason phrase.
+    """
+    return str(strip_control_chars(str(error)))
+
+
 class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip Authorization headers whenever a redirect leaves the original origin.
 
@@ -2549,6 +2557,12 @@ def is_open_vsx_url(url: str | None) -> bool:
     return host == OPEN_VSX_HOST or host.endswith("." + OPEN_VSX_HOST)
 
 
+def is_secure_open_vsx_url(url: str | None) -> bool:
+    """Whether a URL is Open VSX over https, so safe to send its token to."""
+    origin = url_origin(url or "")
+    return origin is not None and origin[0] == "https" and is_open_vsx_url(url)
+
+
 def is_marketplace_url(url: str | None) -> bool:
     """Whether a URL points at Microsoft's Marketplace or one of its CDN hosts."""
     if not url:
@@ -2557,21 +2571,6 @@ def is_marketplace_url(url: str | None) -> bool:
     return any(
         host == known or host.endswith("." + known) for known in MARKETPLACE_HOSTS
     )
-
-
-def resolve_open_vsx_token(
-    args: object, config: Mapping[str, object] | None
-) -> str | None:
-    config = config or {}
-    token = resolve_option(
-        getattr(args, "open_vsx_token", None) if args else None,
-        config,
-        "open_vsx_token",
-        None,
-    )
-    if token:
-        return str(token)
-    return os.environ.get("OVSX_PAT")
 
 
 # Set by merge_installation_config, never read from the file: the gallery that an
@@ -2584,23 +2583,34 @@ def resolve_token_for_service(
     args: object = None,
     config: Mapping[str, object] | None = None,
 ) -> str | None:
-    if is_open_vsx_url(service_url):
-        return resolve_open_vsx_token(args, config)
+    """The access token to send to a gallery, or None.
+
+    --open-vsx-token goes wherever the user pointed the command, a configured
+    token only to the gallery it was configured for, and OVSX_PAT only to Open
+    VSX. A blank token counts as not given: it is what an unset variable in a
+    script expands to.
+    """
     # A token also covers self-hosted Open VSX registries, whose URLs this tool
     # cannot recognize - but never Microsoft's Marketplace, which would otherwise
     # be handed the credential simply because one happens to be set.
     if is_marketplace_url(service_url):
         return None
-    if getattr(args, "open_vsx_token", None) is not None:
-        return resolve_open_vsx_token(args, config)
+    secure_open_vsx = is_secure_open_vsx_url(service_url)
+    # Open VSX is served over https: http:// would only expose the token.
+    if is_open_vsx_url(service_url) and not secure_open_vsx:
+        return None
+    cli_token = getattr(args, "open_vsx_token", None)
+    if cli_token:
+        return str(cli_token)
+    config = config or {}
+    config_token = config.get("open_vsx_token")
+    if secure_open_vsx:
+        return str(config_token) if config_token else os.environ.get("OVSX_PAT")
     # The configured token belongs to the gallery configured alongside it. One
     # named by --service-url or by a single installation must not receive it.
-    config = config or {}
     token_gallery = str(config.get(TOKEN_GALLERY_KEY, configured_gallery(config)))
-    if config.get("open_vsx_token") and url_origin(service_url) == url_origin(
-        token_gallery
-    ):
-        return resolve_open_vsx_token(args, config)
+    if config_token and url_origin(service_url) == url_origin(token_gallery):
+        return str(config_token)
     return None
 
 
@@ -2898,7 +2908,7 @@ def _post_extension_query(
 
     Returns the parsed JSON response, or None if the request ultimately failed.
     """
-    if not token and is_open_vsx_url(service_url):
+    if not token and is_secure_open_vsx_url(service_url):
         token = os.environ.get("OVSX_PAT")
 
     req_data = json.dumps(payload).encode("utf-8")
@@ -2966,8 +2976,9 @@ def _post_extension_query(
                 # every caller as a failed request, so report it the same way.
                 if not isinstance(resp_data, dict):
                     return None
-                # The one place gallery text enters the program, so nothing
-                # downstream has to remember to clean what it prints.
+                # The one place gallery data enters the program, so nothing
+                # downstream has to remember to clean what it prints. Failed
+                # requests are the exception: see error_text.
                 resp_data = cast(dict[str, object], strip_control_chars(resp_data))
                 if cache_file:
                     write_cache_atomically(cache_file, resp_data)
@@ -3029,7 +3040,7 @@ def _post_extension_query(
                 backoff *= 2.0
             else:
                 console_print(
-                    f"{Colors.RED}Failed to query marketplace API: {err}{Colors.ENDC}",
+                    f"{Colors.RED}Failed to query marketplace API: {error_text(err)}{Colors.ENDC}",
                     file=sys.stderr,
                 )
                 break
@@ -3838,9 +3849,9 @@ def download_and_install(
                     dl_cancelled = True
                 except DOWNLOAD_ERRORS as e:
                     if _is_permanent_download_error(e):
-                        permanent_err = str(e)
+                        permanent_err = error_text(e)
                     console_print(
-                        f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {e}{Colors.ENDC}",
+                        f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {error_text(e)}{Colors.ENDC}",
                         file=sys.stderr,
                     )
                     failures.append(job.display_id)
@@ -3879,7 +3890,7 @@ def download_and_install(
                 break
             except DOWNLOAD_ERRORS as e:
                 console_print(
-                    f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {e}{Colors.ENDC}",
+                    f"{prefix}{Colors.RED}✗ Download of {job.display_id} failed: {error_text(e)}{Colors.ENDC}",
                     file=sys.stderr,
                 )
                 failures.append(job.display_id)
@@ -4159,7 +4170,7 @@ def download_vsix(
     )
 
     if not token and (
-        is_open_vsx_url(url) or (service_url and is_open_vsx_url(service_url))
+        is_secure_open_vsx_url(url) or is_secure_open_vsx_url(service_url)
     ):
         token = os.environ.get("OVSX_PAT")
 
@@ -4172,7 +4183,7 @@ def download_vsix(
     # first hop.
     origin = url_origin(url)
     if origin is None or not (
-        (origin[0] == "https" and is_open_vsx_url(url))
+        is_secure_open_vsx_url(url)
         or (origin[1] and origin == url_origin(service_url or ""))
     ):
         token = None

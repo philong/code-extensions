@@ -67,7 +67,7 @@ Accepted by every command:
 * `-i`, `--installation <name>`: Configured installation name to target (repeatable or comma-separated; default: all configured installations). Cannot be combined with `-b`/`--code-binary`.
 * `-s`, `--service-url <url>`: Extension Gallery service API URL. Overrides `open-vsx = true` from the configuration file. A token from the configuration file is only sent to Open VSX or, unless `open-vsx = true` is set there too, the configured `service-url`; for another gallery, pass `--open-vsx-token`.
 * `--open-vsx`: Use the Open VSX Registry (`https://open-vsx.org/vscode/gallery`) instead of the Marketplace.
-* `--open-vsx-token <token>`: Access token for the Open VSX Registry.
+* `--open-vsx-token <token>`: Access token for the Open VSX Registry. Blank counts as not given. Without it or a token in the configuration file, `OVSX_PAT` from the environment is used, for Open VSX only. No token is sent to Open VSX over `http://`.
 
 ### 1. `install` Command
 

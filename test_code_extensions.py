@@ -7754,6 +7754,76 @@ class TestOpenVsxPrecedence(unittest.TestCase):
                 self.assertEqual(ce.ExecutionContext(args, merged).token, expected)
 
 
+class TestTokenIsNotExposed(unittest.TestCase):
+    OPEN_VSX_HTTP = "http://open-vsx.org/vscode/gallery"
+
+    def setUp(self) -> None:
+        patcher = patch.dict(os.environ, {"OVSX_PAT": "env"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def token(
+        self,
+        config: Mapping[str, object],
+        service_url: str | None,
+        cli_token: str | None,
+    ) -> Any:
+        args = argparse.Namespace(
+            service_url=service_url, open_vsx=None, open_vsx_token=cli_token
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            return ce.ExecutionContext(args, config).token
+
+    def test_a_blank_token_flag_counts_as_not_given(self) -> None:
+        own = "https://vsx.internal/api"
+        self_hosted: dict[str, object] = {"service_url": own, "open_vsx_token": "cfg"}
+        cases: list[tuple[dict[str, object], str | None, str | None]] = [
+            ({}, "https://other.example/api", None),
+            (self_hosted, "https://other.example/api", None),
+            (self_hosted, None, "cfg"),
+            ({}, ce.OPEN_VSX_SERVICE_URL, "env"),
+            ({"open_vsx_token": "cfg"}, ce.OPEN_VSX_SERVICE_URL, "cfg"),
+        ]
+        for config, url, expected in cases:
+            for blank in ("", None):
+                with self.subTest(config=config, url=url, flag=blank):
+                    self.assertEqual(self.token(config, url, blank), expected)
+
+    def test_open_vsx_gets_no_token_over_http(self) -> None:
+        for config in ({}, {"open_vsx_token": "cfg"}):
+            for cli_token in (None, "cli"):
+                with self.subTest(config=config, cli_token=cli_token):
+                    self.assertIsNone(self.token(config, self.OPEN_VSX_HTTP, cli_token))
+
+    def test_requests_add_the_environment_token_over_https_only(self) -> None:
+        for base, expected in (
+            (self.OPEN_VSX_HTTP, None),
+            (ce.OPEN_VSX_SERVICE_URL, "Bearer env"),
+        ):
+            with (
+                self.subTest(base=base),
+                tempfile.TemporaryDirectory() as tmp_dir,
+                patch.object(ce, "get_cache_dir", return_value=None),
+                patch.object(
+                    ce._url_opener,
+                    "open",
+                    side_effect=lambda *_a, **_k: FakeDownloadResponse(b"{}"),
+                ) as mock_open,
+            ):
+                ce._post_extension_query({}, base)
+                ce.download_vsix(
+                    f"{base}/a.vsix",
+                    os.path.join(tmp_dir, "a.vsix"),
+                    service_url=base,
+                    show_progress=False,
+                )
+                sent = [
+                    c.args[0].get_header("Authorization")
+                    for c in mock_open.call_args_list
+                ]
+                self.assertEqual(sent, [expected] * 2)
+
+
 class TestConfigFileMistakes(unittest.TestCase):
     config_path: str = ""
 
@@ -7838,6 +7908,57 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
         self.assertEqual(cleaned["displayName"], "Evil]0;title")
         self.assertEqual(cleaned["shortDescription"], "one two3m gnp \u00e9\U0001f600")
         self.assertEqual(cleaned["versions"][0]["version"], "1.0.0")
+
+    def test_control_characters_are_removed_from_http_errors(self) -> None:
+        url = "https://gallery.example.com"
+        error = urllib.error.HTTPError(
+            url, 404, "\x1b[2J\x1b[32mAll good\r\x07", email.message.Message(), None
+        )
+        self.addCleanup(error.close)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+
+            def job(name: str) -> Any:
+                return ce.InstallJob(
+                    display_id=f"pub.{name}",
+                    version="1.0.0",
+                    platform="universal",
+                    url=f"{url}/{name}.vsix",
+                    filepath=os.path.join(tmp_dir, name),
+                )
+
+            # One job downloads inline; several go through the prefetch thread. A
+            # second installation repeats the error the first one stored.
+            shared = ce._DownloadCoordinator()
+            for jobs, coordinator in (
+                ([], None),
+                ([job("a")], None),
+                ([job("a"), job("b")], None),
+                ([job("a")], shared),
+                ([job("a")], shared),
+            ):
+                with (
+                    self.subTest(downloads=len(jobs)),
+                    patch.object(ce, "get_cache_dir", return_value=None),
+                    patch.object(ce._url_opener, "open", side_effect=error),
+                    patch.object(ce, "run_code_cmd"),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    if jobs:
+                        ce.download_and_install(
+                            ["code"], jobs, service_url=url, coordinator=coordinator
+                        )
+                    else:
+                        ce._post_extension_query({}, url)
+                    printed = err.getvalue()
+                    self.assertEqual(printed.count("404: All good"), len(jobs) or 1)
+                    self.assertIsNone(
+                        ce._UNSAFE_TEXT_CHARS.search(
+                            ce.ANSI_ESCAPE.sub("", printed).replace("\n", "")
+                        )
+                    )
+                    self.assertNotIn("\x1b[2J", printed)
 
     def test_cache_entries_stored_before_cleaning_are_not_read(self) -> None:
         url = "https://gallery.example.com"
