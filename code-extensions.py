@@ -2604,8 +2604,9 @@ def resolve_token_for_service(
 
     --open-vsx-token goes wherever the user pointed the command, a configured
     token only to the gallery it was configured for, and OVSX_PAT only to Open
-    VSX. A blank token counts as not given: it is what an unset variable in a
-    script expands to.
+    VSX. A token configured without a gallery of its own is for Open VSX. A blank
+    token counts as not given: it is what an unset variable in a script expands
+    to.
     """
     # A token also covers self-hosted Open VSX registries, whose URLs this tool
     # cannot recognize - but never Microsoft's Marketplace, which would otherwise
@@ -2621,14 +2622,17 @@ def resolve_token_for_service(
         return str(cli_token)
     config = config or {}
     config_token = config.get("open_vsx_token")
-    if secure_open_vsx:
-        return str(config_token) if config_token else os.environ.get("OVSX_PAT")
     # The configured token belongs to the gallery configured alongside it. One
-    # named by --service-url or by a single installation must not receive it.
+    # named by a flag or by a single installation must not receive it. The
+    # Marketplace takes no token, so one configured next to it is for Open VSX.
     token_gallery = str(config.get(TOKEN_GALLERY_KEY, configured_gallery(config)))
-    if config_token and url_origin(service_url) == url_origin(token_gallery):
+    if secure_open_vsx:
+        owned = is_open_vsx_url(token_gallery) or is_marketplace_url(token_gallery)
+    else:
+        owned = url_origin(service_url) == url_origin(token_gallery)
+    if config_token and owned:
         return str(config_token)
-    return None
+    return os.environ.get("OVSX_PAT") if secure_open_vsx else None
 
 
 class InstallationTarget(NamedTuple):
@@ -4186,24 +4190,27 @@ def download_vsix(
         sys.stdout.isatty() if show_progress is None else show_progress
     )
 
-    if not token and (
-        is_secure_open_vsx_url(url) or is_secure_open_vsx_url(service_url)
-    ):
-        token = os.environ.get("OVSX_PAT")
-
     # The download host comes from the gallery response, not from the configured
-    # service, so it is only trusted with the token when it is the service itself
-    # or Open VSX. Anything else - a CDN, a redirector, a host a compromised
-    # response named - is served anonymously. The scheme and port count too, or
-    # an http:// URL for a trusted host would send the token in clear text.
-    # Redirects are handled by _AuthStrippingRedirectHandler; this covers the
-    # first hop.
+    # service, so it is only trusted with the token when it is the service itself,
+    # or Open VSX for a token that is meant for it. Anything else - a CDN, a
+    # redirector, a host a compromised response named - is served anonymously. The
+    # scheme and port count too, or an http:// URL for a trusted host would send
+    # the token in clear text. Redirects are handled by
+    # _AuthStrippingRedirectHandler; this covers the first hop.
     origin = url_origin(url)
-    if origin is None or not (
-        is_secure_open_vsx_url(url)
-        or (origin[1] and origin == url_origin(service_url or ""))
-    ):
+    from_service = (
+        origin is not None
+        and bool(origin[1])
+        and origin == url_origin(service_url or "")
+    )
+    to_open_vsx = is_secure_open_vsx_url(url)
+    open_vsx_token = service_url is None or is_secure_open_vsx_url(service_url)
+    if not from_service and not (to_open_vsx and open_vsx_token):
         token = None
+    # Another gallery may leave its packages on Open VSX: its own token stays
+    # behind, but OVSX_PAT is for that host.
+    if not token and to_open_vsx:
+        token = os.environ.get("OVSX_PAT")
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"

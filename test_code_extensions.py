@@ -7789,6 +7789,59 @@ class TestTokenIsNotExposed(unittest.TestCase):
                 with self.subTest(config=config, url=url, flag=blank):
                     self.assertEqual(self.token(config, url, blank), expected)
 
+    def test_a_private_gallery_token_does_not_go_to_open_vsx(self) -> None:
+        own = "https://vsx.internal/api"
+        top: dict[str, object] = {"service_url": own, "open_vsx_token": "cfg"}
+        plain: dict[str, object] = {"open_vsx_token": "cfg"}
+        inherited = ce.merge_installation_config(top, "codium", {"open_vsx": True})
+        its_own = ce.merge_installation_config(
+            top, "codium", {"open_vsx": True, "open_vsx_token": "inst"}
+        )
+        cases: list[tuple[Mapping[str, object], str | None, str]] = [
+            (top, None, "env"),
+            (inherited, None, "env"),
+            (top, "cli", "cli"),
+            # Configured for Open VSX, or next to no gallery that takes a token.
+            (its_own, None, "inst"),
+            (plain, None, "cfg"),
+            ({**plain, "open_vsx": True}, None, "cfg"),
+            ({**plain, "service_url": ce.DEFAULT_SERVICE_URL}, None, "cfg"),
+        ]
+        for config, cli_token, expected in cases:
+            with self.subTest(config=config, cli_token=cli_token):
+                self.assertEqual(
+                    self.token(config, ce.OPEN_VSX_SERVICE_URL, cli_token), expected
+                )
+
+    def test_a_private_gallery_token_stays_off_open_vsx_downloads(self) -> None:
+        own = "https://vsx.internal/api"
+        package = "https://open-vsx.org/api/a.vsix"
+        cases = [
+            (package, own, "env", "Bearer env"),
+            (package, own, "", None),
+            (package, ce.OPEN_VSX_SERVICE_URL, "env", "Bearer secret"),
+            (package, None, "env", "Bearer secret"),
+            ("https://vsx.internal/a.vsix", own, "env", "Bearer secret"),
+        ]
+        for url, service_url, pat, expected in cases:
+            with (
+                self.subTest(url=url, service_url=service_url, pat=pat),
+                tempfile.TemporaryDirectory() as tmp_dir,
+                patch.dict(os.environ, {"OVSX_PAT": pat}),
+                patch.object(
+                    ce._url_opener, "open", return_value=FakeDownloadResponse(b"{}")
+                ) as mock_open,
+            ):
+                ce.download_vsix(
+                    url,
+                    os.path.join(tmp_dir, "a.vsix"),
+                    token="secret",
+                    service_url=service_url,
+                    show_progress=False,
+                )
+                sent = mock_open.call_args.args[0].get_header("Authorization")
+                self.assertEqual(sent, expected)
+
     def test_open_vsx_gets_no_token_over_http(self) -> None:
         for config in ({}, {"open_vsx_token": "cfg"}):
             for cli_token in (None, "cli"):

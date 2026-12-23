@@ -65,9 +65,9 @@ Accepted by every command:
 
 * `-b`, `--code-binary <path>`: Path to the VS Code binary/executable or its fork (default: `code`).
 * `-i`, `--installation <name>`: Configured installation name to target (repeatable or comma-separated; default: all configured installations). Cannot be combined with `-b`/`--code-binary`.
-* `-s`, `--service-url <url>`: Extension Gallery service API URL. Overrides `open-vsx = true` from the configuration file. A token from the configuration file is only sent to Open VSX or, unless `open-vsx = true` is set there too, the configured `service-url`; for another gallery, pass `--open-vsx-token`.
+* `-s`, `--service-url <url>`: Extension Gallery service API URL. Overrides `open-vsx = true` from the configuration file. A token from the configuration file is only sent to the gallery configured there: Open VSX, unless `service-url` names another one and `open-vsx = true` is not set. For another gallery, pass `--open-vsx-token`.
 * `--open-vsx`: Use the Open VSX Registry (`https://open-vsx.org/vscode/gallery`) instead of the Marketplace.
-* `--open-vsx-token <token>`: Access token for the Open VSX Registry. Blank counts as not given. Without it or a token in the configuration file, `OVSX_PAT` from the environment is used, for Open VSX only. No token is sent to Open VSX over `http://`.
+* `--open-vsx-token <token>`: Access token for the Open VSX Registry. Blank counts as not given. Without it or a token configured for Open VSX, `OVSX_PAT` from the environment is used, for Open VSX only. No token is sent to Open VSX over `http://`.
 
 ### 1. `install` Command
 
@@ -249,7 +249,7 @@ Settings are resolved in one order everywhere: a flag passed on the command line
 
 Define `[installations.<name>]` tables in `config.toml` to manage several VS Code installations (for example VS Code and a fork) in a single run such as `code-extensions update -y`:
 
-* **Supported per-installation keys**: `code-binary` (defaults to `<name>`), `open-vsx`, `service-url`, `open-vsx-token`, `min-release-age`, `include-prerelease`, `no-code-version-check`, and `extensions-dir`. Any unset key inherits the top-level global setting. A global `open-vsx-token` is only sent to Open VSX or, unless the global `open-vsx` is `true`, the global `service-url`; an installation using another gallery needs its own `open-vsx-token`.
+* **Supported per-installation keys**: `code-binary` (defaults to `<name>`), `open-vsx`, `service-url`, `open-vsx-token`, `min-release-age`, `include-prerelease`, `no-code-version-check`, and `extensions-dir`. Any unset key inherits the top-level global setting. A global `open-vsx-token` is only sent to the global gallery: Open VSX, unless the global `service-url` names another one and the global `open-vsx` is not `true`. An installation using another gallery needs its own `open-vsx-token`.
 * **Targeting**: Without `-i`/`--installation` (or `-b`/`--code-binary`), commands run across every configured `[installations.<name>]` entry in order. Pass `-i name` (repeatable, or `-i name1,name2`) to run on a subset, or `-b <path>` to target a single binary directly.
 ### Auto-update state
 
