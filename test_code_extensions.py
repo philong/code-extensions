@@ -7882,6 +7882,64 @@ class TestConfigFileMistakes(unittest.TestCase):
                     ["1.2.3", "1.2.4"],
                 )
 
+    def test_rejected_values_can_be_read_and_unset(self) -> None:
+        kept = "# keep me\nmin-release-age = '1d'\n"
+        cases = [
+            ('[extensions."A.b"]\nmin-release-age = "3 days"', "a.b.min_release_age"),
+            ('[extensions."a.b"]\nignroe = "3 days"', "a.b.ignroe"),
+            ('[installations.x]\nbogus = "3 days"', "installations.x.bogus"),
+        ]
+        for text, key in cases:
+            with self.subTest(key=key):
+                _, err = self.load(f"{kept}{text}\n")
+                self.assertIn("Warning", err)
+                for action in ("get", "unset"):
+                    args = argparse.Namespace(action=action, key=key, value=None)
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()) as out,
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        ce.handle_config(args, ce.load_config())
+                    if action == "get":
+                        self.assertEqual(out.getvalue(), "3 days\n")
+                with open(self.config_path, encoding="utf-8") as f:
+                    text_after = f.read()
+                self.assertNotIn("3 days", text_after)
+                self.assertTrue(text_after.startswith(kept))
+
+    def test_unset_leaves_sections_and_absent_keys_alone(self) -> None:
+        text = (
+            '[extensions."a.b"]\nignore = true # why\n'
+            '[installations.x]\nopen-vsx-token = "s3cret"\n'
+        )
+        self.load(text)
+        for key in (
+            "extensions",
+            "installations",
+            "extension",
+            "installation",
+            "bogus",
+            "a.b.bogus",
+            "c.d.ignore",
+        ):
+            with self.subTest(key=key):
+                args = argparse.Namespace(action="get", key=key, value=None)
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                    self.assertRaises(SystemExit),
+                ):
+                    ce.handle_config(args, ce.load_config())
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("is not set", err.getvalue())
+
+                args = argparse.Namespace(action="unset", key=key, value=None)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    ce.handle_config(args, ce.load_config())
+                self.assertIn("is not set", out.getvalue())
+                with open(self.config_path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), text)
+
     def test_set_does_not_echo_a_token(self) -> None:
         for key in ("open_vsx_token", "installations.code.open_vsx_token"):
             with self.subTest(key=key):

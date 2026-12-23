@@ -1983,19 +1983,10 @@ def edit_toml_text(
     return newline.join(line.rstrip("\r") for line in out).rstrip("\r\n") + newline
 
 
-def config_edit_took_effect(
-    text: str,
-    table: tuple[str, ...] | None,
-    key: str,
-    value: object,
-    delete: bool,
-) -> bool:
-    """Whether re-reading the edited text really yields the requested change."""
-    try:
-        parsed = parse_toml_text(text)
-    except ValueError:
-        return False
-
+def raw_config_values(
+    parsed: Mapping[str, object], table: tuple[str, ...] | None, key: str
+) -> list[object]:
+    """Every value parsed TOML holds for a setting, whichever way it is spelled."""
     sections: list[Mapping[str, object]] = []
     if table is None:
         sections.append(parsed)
@@ -2014,15 +2005,55 @@ def config_edit_took_effect(
                     sections.append(data)
 
     target_key = normalize_toml_key(key)
-    seen = False
-    for section in sections:
-        for k, v in section.items():
-            if normalize_toml_key(k) != target_key:
-                continue
-            if delete or v != value:
-                return False
-            seen = True
-    return not seen if delete else seen
+    return [
+        v
+        for section in sections
+        for k, v in section.items()
+        if normalize_toml_key(k) == target_key
+    ]
+
+
+# Tables load_config always adds to the config. They are not settings: unsetting
+# one would delete every rule in it.
+CONFIG_SECTIONS = frozenset({"extensions", "installations"})
+
+
+def rejected_config_value(
+    config_path: str, table: tuple[str, ...] | None, key: str
+) -> object:
+    """The value the file holds for a setting load_config left out, or None.
+
+    load_config drops invalid values and unknown keys with a warning. They have
+    to stay reachable, or `config unset` could not remove what it warns about.
+    """
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            parsed = parse_toml_text(f.read())
+    except (OSError, ValueError):
+        return None
+    # A table is a section of the file, not a setting.
+    values = [
+        v for v in raw_config_values(parsed, table, key) if not isinstance(v, dict)
+    ]
+    return values[-1] if values else None
+
+
+def config_edit_took_effect(
+    text: str,
+    table: tuple[str, ...] | None,
+    key: str,
+    value: object,
+    delete: bool,
+) -> bool:
+    """Whether re-reading the edited text really yields the requested change."""
+    try:
+        parsed = parse_toml_text(text)
+    except ValueError:
+        return False
+    values = raw_config_values(parsed, table, key)
+    if delete:
+        return not values
+    return bool(values) and all(v == value for v in values)
 
 
 def update_config_file(
@@ -2250,50 +2281,30 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
             sys.exit(1)
 
         target_type, ext_id, prop = parse_config_key(args.key, validate=False)
-        if target_type == "global":
-            val = config.get(ext_id.replace("-", "_"))
-            if val is not None:
-                print(val)
+        val: object = None
+        if target_type != "invalid_installation":
+            if target_type == "global":
+                norm_key = ext_id.replace("-", "_")
+                if norm_key not in CONFIG_SECTIONS:
+                    val = config.get(norm_key)
             else:
-                print(
-                    f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
-                    file=sys.stderr,
+                norm_key = prop.replace("-", "_") if prop else ""
+                tables = config.get(
+                    "installations" if target_type == "installation" else "extensions"
                 )
-                sys.exit(1)
-        elif target_type == "installation":
-            insts_val = config.get("installations")
-            insts = insts_val if isinstance(insts_val, dict) else {}
-            prop_key = prop.replace("-", "_") if prop else ""
-            inst_target = insts.get(ext_id.lower())
-            val = inst_target.get(prop_key) if isinstance(inst_target, dict) else None
-            if val is not None:
-                print(val)
-            else:
-                print(
-                    f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
-                    file=sys.stderr,
+                entry = tables.get(ext_id) if isinstance(tables, dict) else None
+                val = entry.get(norm_key) if isinstance(entry, dict) else None
+            if val is None:
+                val = rejected_config_value(
+                    config_path, config_table_path(target_type, ext_id), norm_key
                 )
-                sys.exit(1)
-        elif target_type == "invalid_installation":
+        if val is None:
             print(
                 f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
                 file=sys.stderr,
             )
             sys.exit(1)
-        else:
-            exts_val = config.get("extensions")
-            exts = exts_val if isinstance(exts_val, dict) else {}
-            prop_key = prop.replace("-", "_") if prop else ""
-            ext_target = exts.get(ext_id.lower())
-            val = ext_target.get(prop_key) if isinstance(ext_target, dict) else None
-            if val is not None:
-                print(val)
-            else:
-                print(
-                    f"{Colors.YELLOW}Key '{args.key}' is not set in configuration.{Colors.ENDC}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
+        print(val)
         return
 
     if action == "set":
@@ -2406,7 +2417,7 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
 
         if target_type == "global":
             norm_key = ext_id.replace("-", "_")
-            if norm_key in config:
+            if norm_key in config and norm_key not in CONFIG_SECTIONS:
                 del config[norm_key]
                 changed = True
         elif target_type == "installation":
@@ -2437,6 +2448,10 @@ def handle_config(args: argparse.Namespace, config: dict[str, object]) -> None:
                 if not exts[norm_ext_id]:
                     del exts[norm_ext_id]
                 changed = True
+
+        if not changed and target_type != "invalid_installation":
+            table = config_table_path(target_type, ext_id)
+            changed = rejected_config_value(config_path, table, norm_key) is not None
 
         if changed:
             update_config_file(
