@@ -7685,6 +7685,24 @@ class TestOpenVsxPrecedence(unittest.TestCase):
         args = argparse.Namespace(service_url=url, open_vsx=True)
         self.assertEqual(ce.resolve_service_url(args, {}), ce.OPEN_VSX_SERVICE_URL)
 
+    def test_a_blank_service_url_counts_as_not_given(self) -> None:
+        own = "https://vsx.internal/api"
+        for blank in ("", "  "):
+            cases: list[tuple[dict[str, object], str]] = [
+                ({"open_vsx": True}, ce.OPEN_VSX_SERVICE_URL),
+                ({"service_url": own}, own),
+                ({"service_url": blank}, ce.DEFAULT_SERVICE_URL),
+                ({}, ce.DEFAULT_SERVICE_URL),
+            ]
+            for config, expected in cases:
+                with self.subTest(blank=blank, config=config):
+                    args = argparse.Namespace(service_url=blank, open_vsx=None)
+                    self.assertEqual(ce.resolve_service_url(args, config), expected)
+                    merged = ce.merge_installation_config(
+                        config, "codium", {"service_url": blank}
+                    )
+                    self.assertEqual(ce.resolve_service_url(args, merged), expected)
+
     def test_a_configured_token_stays_with_the_configured_gallery(self) -> None:
         own = "https://vsx.internal/api"
         other = "https://other.example/api"
@@ -7785,9 +7803,20 @@ class TestTokenIsNotExposed(unittest.TestCase):
             ({"open_vsx_token": "cfg"}, ce.OPEN_VSX_SERVICE_URL, "cfg"),
         ]
         for config, url, expected in cases:
-            for blank in ("", None):
+            for blank in ("", "  ", None):
                 with self.subTest(config=config, url=url, flag=blank):
                     self.assertEqual(self.token(config, url, blank), expected)
+
+    def test_a_blank_configured_or_environment_token_counts_as_not_set(self) -> None:
+        url = ce.OPEN_VSX_SERVICE_URL
+        for blank in ("", "  "):
+            with self.subTest(blank=blank):
+                self.assertEqual(
+                    self.token({"open_vsx_token": blank}, url, None), "env"
+                )
+                with patch.dict(os.environ, {"OVSX_PAT": blank}):
+                    self.assertIsNone(self.token({}, url, None))
+                    self.assert_requests_send(url, None)
 
     def test_a_private_gallery_token_does_not_go_to_open_vsx(self) -> None:
         own = "https://vsx.internal/api"
@@ -7848,33 +7877,36 @@ class TestTokenIsNotExposed(unittest.TestCase):
                 with self.subTest(config=config, cli_token=cli_token):
                     self.assertIsNone(self.token(config, self.OPEN_VSX_HTTP, cli_token))
 
+    def assert_requests_send(self, base: str, expected: str | None) -> None:
+        """Check the token of a query and a download made without one."""
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            patch.object(ce, "get_cache_dir", return_value=None),
+            patch.object(
+                ce._url_opener,
+                "open",
+                side_effect=lambda *_a, **_k: FakeDownloadResponse(b"{}"),
+            ) as mock_open,
+        ):
+            ce._post_extension_query({}, base)
+            ce.download_vsix(
+                f"{base}/a.vsix",
+                os.path.join(tmp_dir, "a.vsix"),
+                service_url=base,
+                show_progress=False,
+            )
+            sent = [
+                c.args[0].get_header("Authorization") for c in mock_open.call_args_list
+            ]
+        self.assertEqual(sent, [expected] * 2)
+
     def test_requests_add_the_environment_token_over_https_only(self) -> None:
         for base, expected in (
             (self.OPEN_VSX_HTTP, None),
             (ce.OPEN_VSX_SERVICE_URL, "Bearer env"),
         ):
-            with (
-                self.subTest(base=base),
-                tempfile.TemporaryDirectory() as tmp_dir,
-                patch.object(ce, "get_cache_dir", return_value=None),
-                patch.object(
-                    ce._url_opener,
-                    "open",
-                    side_effect=lambda *_a, **_k: FakeDownloadResponse(b"{}"),
-                ) as mock_open,
-            ):
-                ce._post_extension_query({}, base)
-                ce.download_vsix(
-                    f"{base}/a.vsix",
-                    os.path.join(tmp_dir, "a.vsix"),
-                    service_url=base,
-                    show_progress=False,
-                )
-                sent = [
-                    c.args[0].get_header("Authorization")
-                    for c in mock_open.call_args_list
-                ]
-                self.assertEqual(sent, [expected] * 2)
+            with self.subTest(base=base):
+                self.assert_requests_send(base, expected)
 
 
 class TestConfigFileMistakes(unittest.TestCase):

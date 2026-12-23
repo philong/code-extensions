@@ -1592,15 +1592,19 @@ def configured_gallery(config: Mapping[str, object]) -> str:
     """The gallery URL a config selects, leaving command-line flags aside."""
     if config.get("open_vsx"):
         return OPEN_VSX_SERVICE_URL
-    return str(resolve_option(None, config, "service_url", DEFAULT_SERVICE_URL))
+    return str(config.get("service_url") or "").strip() or DEFAULT_SERVICE_URL
 
 
 def resolve_service_url(args: object, config: Mapping[str, object]) -> str:
-    """The gallery to use: --open-vsx, then --service-url, then the config."""
+    """The gallery to use: --open-vsx, then --service-url, then the config.
+
+    A blank URL counts as not given: it is what an unset variable in a script
+    expands to.
+    """
     if getattr(args, "open_vsx", None):
         return OPEN_VSX_SERVICE_URL
-    cli_url = getattr(args, "service_url", None)
-    url = str(configured_gallery(config) if cli_url is None else cli_url).rstrip("/")
+    cli_url = str(getattr(args, "service_url", None) or "").strip()
+    url = (cli_url or configured_gallery(config)).rstrip("/")
     if url.lower().startswith("http://"):
         console_print(
             f"{Colors.YELLOW}Warning: Service URL '{url}' uses insecure HTTP; extension metadata and downloads could be tampered with in transit.{Colors.ENDC}",
@@ -2595,6 +2599,11 @@ def is_marketplace_url(url: str | None) -> bool:
 TOKEN_GALLERY_KEY = "_open_vsx_token_gallery"
 
 
+def given_token(value: object) -> str | None:
+    """A token as the user meant it: None when it is unset or blank."""
+    return str(value or "").strip() or None
+
+
 def resolve_token_for_service(
     service_url: str,
     args: object = None,
@@ -2617,11 +2626,11 @@ def resolve_token_for_service(
     # Open VSX is served over https: http:// would only expose the token.
     if is_open_vsx_url(service_url) and not secure_open_vsx:
         return None
-    cli_token = getattr(args, "open_vsx_token", None)
+    cli_token = given_token(getattr(args, "open_vsx_token", None))
     if cli_token:
-        return str(cli_token)
+        return cli_token
     config = config or {}
-    config_token = config.get("open_vsx_token")
+    config_token = given_token(config.get("open_vsx_token"))
     # The configured token belongs to the gallery configured alongside it. One
     # named by a flag or by a single installation must not receive it. The
     # Marketplace takes no token, so one configured next to it is for Open VSX.
@@ -2631,8 +2640,8 @@ def resolve_token_for_service(
     else:
         owned = url_origin(service_url) == url_origin(token_gallery)
     if config_token and owned:
-        return str(config_token)
-    return os.environ.get("OVSX_PAT") if secure_open_vsx else None
+        return config_token
+    return given_token(os.environ.get("OVSX_PAT")) if secure_open_vsx else None
 
 
 class InstallationTarget(NamedTuple):
@@ -2659,6 +2668,9 @@ def merge_installation_config(
     config: Mapping[str, object], name: str, inst_cfg: Mapping[str, object]
 ) -> dict[str, object]:
     """Build an effective config dict for one configured installation."""
+    # A blank service_url counts as not set, so the global one is inherited.
+    if not str(inst_cfg.get("service_url") or "").strip():
+        inst_cfg = {k: v for k, v in inst_cfg.items() if k != "service_url"}
     merged = dict(config)
     merged["code_binary"] = inst_cfg.get("code_binary") or name
     for key, val in inst_cfg.items():
@@ -2930,7 +2942,7 @@ def _post_extension_query(
     Returns the parsed JSON response, or None if the request ultimately failed.
     """
     if not token and is_secure_open_vsx_url(service_url):
-        token = os.environ.get("OVSX_PAT")
+        token = given_token(os.environ.get("OVSX_PAT"))
 
     req_data = json.dumps(payload).encode("utf-8")
     cache_dir = get_cache_dir()
@@ -4210,7 +4222,7 @@ def download_vsix(
     # Another gallery may leave its packages on Open VSX: its own token stays
     # behind, but OVSX_PAT is for that host.
     if not token and to_open_vsx:
-        token = os.environ.get("OVSX_PAT")
+        token = given_token(os.environ.get("OVSX_PAT"))
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"

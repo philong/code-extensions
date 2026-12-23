@@ -65,7 +65,7 @@ Accepted by every command:
 
 * `-b`, `--code-binary <path>`: Path to the VS Code binary/executable or its fork (default: `code`).
 * `-i`, `--installation <name>`: Configured installation name to target (repeatable or comma-separated; default: all configured installations). Cannot be combined with `-b`/`--code-binary`.
-* `-s`, `--service-url <url>`: Extension Gallery service API URL. Overrides `open-vsx = true` from the configuration file. A token from the configuration file is only sent to the gallery configured there: Open VSX, unless `service-url` names another one and `open-vsx = true` is not set. For another gallery, pass `--open-vsx-token`.
+* `-s`, `--service-url <url>`: Extension Gallery service API URL. Blank counts as not given. Overrides `open-vsx = true` from the configuration file. A token from the configuration file is only sent to the gallery configured there: Open VSX, unless `service-url` names another one and `open-vsx = true` is not set. For another gallery, pass `--open-vsx-token`.
 * `--open-vsx`: Use the Open VSX Registry (`https://open-vsx.org/vscode/gallery`) instead of the Marketplace.
 * `--open-vsx-token <token>`: Access token for the Open VSX Registry. Blank counts as not given. Without it or a token configured for Open VSX, `OVSX_PAT` from the environment is used, for Open VSX only. No token is sent to Open VSX over `http://`.
 
