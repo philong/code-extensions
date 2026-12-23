@@ -8060,6 +8060,26 @@ class TestGalleryTextIsSafeToPrint(unittest.TestCase):
         self.assertEqual(updates[0]["latest_release_date"], "")
 
 
+class TestLocalTargetPlatform(unittest.TestCase):
+    def test_only_known_linux_machines_get_a_native_build(self) -> None:
+        cases = [
+            ("x86_64", "linux-x64"),
+            ("amd64", "linux-x64"),
+            ("aarch64", "linux-arm64"),
+            ("armv7l", "linux-armhf"),
+            ("riscv64", "universal"),
+            ("ppc64le", "universal"),
+            ("loongarch64", "universal"),
+        ]
+        for machine, expected in cases:
+            with (
+                self.subTest(machine=machine),
+                patch.object(ce.platform, "system", return_value="Linux"),
+                patch.object(ce.platform, "machine", return_value=machine),
+            ):
+                self.assertEqual(ce.get_local_target_platform(), expected)
+
+
 class TestUncheckedExtensionsAreReported(unittest.TestCase):
     gallery: ClassVar[dict[str, Any]] = {
         "pub.ok": make_mock_gallery_extension("pub", "ok", "1.0.0")

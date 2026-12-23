@@ -365,7 +365,9 @@ def get_local_target_platform() -> str:
     if system == "linux":
         if "arm" in machine or "aarch64" in machine:
             return "linux-arm64" if "64" in machine else "linux-armhf"
-        return "linux-x64"
+        # Native builds exist for no other architecture (riscv64, ppc64le...), and
+        # the x64 one would be preferred to a universal build that does run there.
+        return "linux-x64" if machine in ("x86_64", "amd64") else "universal"
     elif system == "darwin":
         return (
             "darwin-arm64"
